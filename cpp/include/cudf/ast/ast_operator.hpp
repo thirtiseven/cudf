@@ -96,7 +96,10 @@ enum class ast_operator : int32_t {
   CAST_TO_DECIMAL32,   ///< Cast numeric to decimal32; decimal scale is preserved, otherwise zero
   CAST_TO_DECIMAL64,   ///< Cast numeric to decimal64; decimal scale is preserved, otherwise zero
   CAST_TO_DECIMAL128,  ///< Cast a decimal value to decimal128, preserving its scale (JIT only)
-  RESCALE              ///< Rescale a fixed-point value to the target scale (truncates toward zero)
+  RESCALE,             ///< Rescale a fixed-point value to the target scale (truncates toward zero)
+  // Ternary operators
+  IF_ELSE  ///< Evaluates only the selected branch: `cond ? then : else`. A null condition selects
+           ///< the else branch
 };
 
 /** @} */  // end of group
