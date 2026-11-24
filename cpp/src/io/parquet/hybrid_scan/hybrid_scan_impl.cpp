@@ -733,6 +733,7 @@ void hybrid_scan_reader_impl::prepare_materialization(
   reset_internal_state();
   initialize_options(options, row_group_indices.size(), stream, mr);
   select_columns(columns_mode, options);
+  initialize_output_dict_column_mask(options);
   reset_output_buffers();
 
   _input_pass_read_limit   = pass_read_limit;
@@ -985,6 +986,7 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _options.case_sensitive_names        = true;
   _options.prepend_source_index_column = false;
   _options.prepend_row_index_column    = false;
+  _output_dict_column_mask.clear();
 
   _num_sources             = 0;
   _input_pass_read_limit   = 0;
@@ -1242,13 +1244,20 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
     }
   }
 
+  auto const num_prepended_columns =
+    columns_mode == read_columns_mode::FILTER_COLUMNS
+      ? static_cast<std::size_t>(_options.prepend_source_index_column) +
+          static_cast<std::size_t>(_options.prepend_row_index_column)
+      : std::size_t{0};
+
   // Create a table from the output columns.
   auto read_table = std::make_unique<table>(std::move(out_columns));
 
   // If the input row mask is empty, all rows are pruned anyway.
   if (row_mask.is_empty()) {
     _output_chunk_produced = true;
-    return {std::move(read_table), std::move(out_metadata)};
+    return {encode_output_dict_columns(std::move(read_table), num_prepended_columns),
+            std::move(out_metadata)};
   }
 
   CUDF_EXPECTS(row_mask.type().id() == type_id::BOOL8, "Input row mask must be a boolean column");
@@ -1300,7 +1309,8 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
                                                cudf::null_policy::EXCLUDE,
                                                _stream,
                                                _mr);
-  return {std::move(output_table), std::move(out_metadata)};
+  return {encode_output_dict_columns(std::move(output_table), num_prepended_columns),
+          std::move(out_metadata)};
 }
 
 void hybrid_scan_reader_impl::set_pass_page_mask(std::span<bool const> data_page_mask)
