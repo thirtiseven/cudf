@@ -110,6 +110,7 @@ struct expression_device_view {
   device_span<generic_scalar_device_view const> literals;
   device_span<plan_entry const> entries;
   cudf::size_type num_intermediates;
+  nan_semantics semantics{nan_semantics::IEEE754};  ///< How NaN values compare (never DEFAULT)
 };
 
 /**

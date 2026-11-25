@@ -7,6 +7,8 @@
 
 #include <cudf/detail/integral_math.cuh>
 #include <cudf/detail/operators/arithmetic.cuh>
+#include <cudf/detail/operators/comparison.cuh>
+#include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>
 
@@ -303,6 +305,20 @@ struct LogicalOr {
   }
 };
 
+/**
+ * @brief Operand types whose comparison depends on `nan_semantics`: at least one of them is
+ * floating-point
+ */
+template <typename TypeLhs, typename TypeRhs>
+concept has_floating_point_operand =
+  cuda::std::floating_point<TypeLhs> or cuda::std::floating_point<TypeRhs>;
+
+using cudf::detail::ops::etl_equal;
+using cudf::detail::ops::etl_less;
+
+// The comparison operators below hold how NaN values compare. Default construction selects
+// `nan_semantics::IEEE754`; the `nan_semantics::ETL` branch only exists for floating-point
+// operands and is selected at runtime.
 struct Equal {
   template <typename TypeLhs, typename TypeRhs>
   __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x == y)

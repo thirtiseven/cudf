@@ -592,6 +592,9 @@ std::unique_ptr<cudf::jni::ast::compiled_expr> compile_serialized_ast(
 {
   auto jni_expr_ptr = std::make_unique<cudf::jni::ast::compiled_expr>(mode);
   (void)compile_expression(*jni_expr_ptr, jni_ast);
+  if (mode == cudf::jni::ast::compilation_mode::JIT) {
+    jni_expr_ptr->set_jit_nan_semantics(cudf::nan_semantics::ETL);
+  }
 
   if (!jni_ast.at_eof()) { throw std::invalid_argument("Extra bytes at end of serialized AST"); }
 

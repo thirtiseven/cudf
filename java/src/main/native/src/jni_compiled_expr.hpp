@@ -119,6 +119,13 @@ class compiled_expr {
     if (!is_jit()) { throw std::logic_error("Expression was not compiled for JIT"); }
     return expressions.back();
   }
+
+  void set_jit_nan_semantics(cudf::nan_semantics semantics)
+  {
+    if (is_jit()) {
+      const_cast<cudf::ast::expression&>(expressions.back()).set_nan_semantics(semantics);
+    }
+  }
 };
 
 }  // namespace ast

@@ -127,6 +127,12 @@ enum class nan_equality /*unspecified*/ {
   UNEQUAL     ///< All NaNs compare unequal (IEEE754 behavior)
 };
 
+enum class nan_semantics : uint8_t {
+  DEFAULT,  ///< The libcudf default, currently IEEE754
+  IEEE754,  ///< NaN is unordered and unequal to every value (IEEE 754 comparison predicates)
+  ETL       ///< NaNs are equal to each other and greater than every other value
+};
+
 /**
  * @brief Enum to consider two nulls as equal or unequal
  */
