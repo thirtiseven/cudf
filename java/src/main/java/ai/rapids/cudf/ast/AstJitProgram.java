@@ -82,6 +82,10 @@ public final class AstJitProgram implements AutoCloseable {
     }
   }
 
+  public void noWarnLeakExpected() {
+    cleaner.noWarnLeakExpected();
+  }
+
   /**
    * Compile a reusable program from one or more JIT-compiled expressions.
    * The schema table and expressions are inspected during construction but are not retained. The
