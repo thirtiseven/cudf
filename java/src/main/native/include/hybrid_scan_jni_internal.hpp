@@ -83,7 +83,8 @@ struct row_group_span_holder {
  */
 cudf::io::parquet_reader_options build_options(JNIEnv* env,
                                                jobjectArray j_column_names,
-                                               jint time_unit_type_id);
+                                               jint time_unit_type_id,
+                                               jobjectArray j_dict32_cols = nullptr);
 
 row_group_span_holder make_row_group_span(JNIEnv* env, jintArray j_row_groups);
 

@@ -33,7 +33,8 @@ Java_ai_rapids_cudf_ParquetChunkedReader_create(JNIEnv* env,
                                                 jbooleanArray j_col_binary_read,
                                                 jstring inp_file_path,
                                                 jlongArray addrs_sizes,
-                                                jint unit)
+                                                jint unit,
+                                                jobjectArray j_dict32_cols)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "Null col_binary_read", nullptr);
   bool read_buffer = true;
@@ -57,6 +58,7 @@ Java_ai_rapids_cudf_ParquetChunkedReader_create(JNIEnv* env,
     }
 
     cudf::jni::native_jstringArray n_filter_col_names(env, filter_col_names);
+    cudf::jni::native_jstringArray n_dict32_cols(env, j_dict32_cols);
 
     // TODO: This variable is unused now, but we still don't know what to do with it yet.
     // As such, it needs to stay here for a little more time before we decide to use it again,
@@ -77,6 +79,9 @@ Java_ai_rapids_cudf_ParquetChunkedReader_create(JNIEnv* env,
     auto opts_builder = cudf::io::parquet_reader_options::builder(source);
     if (n_filter_col_names.size() > 0) {
       opts_builder = opts_builder.column_names(n_filter_col_names.as_cpp_vector());
+    }
+    if (!n_dict32_cols.is_null() && n_dict32_cols.size() > 0) {
+      opts_builder = opts_builder.dictionary32_columns(n_dict32_cols.as_cpp_vector());
     }
     auto const read_opts = opts_builder.convert_strings_to_categories(false)
                              .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
@@ -104,7 +109,8 @@ Java_ai_rapids_cudf_ParquetChunkedReader_createWithDataSource(JNIEnv* env,
                                                               jobjectArray filter_col_names,
                                                               jbooleanArray j_col_binary_read,
                                                               jint unit,
-                                                              jlong ds_handle)
+                                                              jlong ds_handle,
+                                                              jobjectArray j_dict32_cols)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "Null col_binary_read", 0);
   JNI_NULL_CHECK(env, ds_handle, "Null DataSouurce", 0);
@@ -114,6 +120,7 @@ Java_ai_rapids_cudf_ParquetChunkedReader_createWithDataSource(JNIEnv* env,
     cudf::jni::auto_set_device(env);
 
     cudf::jni::native_jstringArray n_filter_col_names(env, filter_col_names);
+    cudf::jni::native_jstringArray n_dict32_cols(env, j_dict32_cols);
 
     // TODO: This variable is unused now, but we still don't know what to do with it yet.
     // As such, it needs to stay here for a little more time before we decide to use it again,
@@ -127,6 +134,9 @@ Java_ai_rapids_cudf_ParquetChunkedReader_createWithDataSource(JNIEnv* env,
     auto opts_builder = cudf::io::parquet_reader_options::builder(source);
     if (n_filter_col_names.size() > 0) {
       opts_builder = opts_builder.column_names(n_filter_col_names.as_cpp_vector());
+    }
+    if (!n_dict32_cols.is_null() && n_dict32_cols.size() > 0) {
+      opts_builder = opts_builder.dictionary32_columns(n_dict32_cols.as_cpp_vector());
     }
     auto const read_opts = opts_builder.convert_strings_to_categories(false)
                              .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))

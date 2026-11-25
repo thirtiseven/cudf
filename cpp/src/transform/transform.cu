@@ -1234,4 +1234,36 @@ std::unique_ptr<table> transform_program::run(table_view const& table,
   return run(inputs, impl_->ast_outputs_, {}, table.num_rows(), stream, mr);
 }
 
+std::unique_ptr<table> transform_program::run_with_user_data(void* user_data,
+                                                             size_type row_size,
+                                                             cuda::stream_ref stream,
+                                                             cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(impl_->ast_input_column_indices_.has_value(),
+               "Transform program was not constructed from an AST expression",
+               std::invalid_argument);
+  std::vector<transform_input> inputs;
+  inputs.reserve(impl_->ast_scalar_columns_.size());
+  for (auto& col : impl_->ast_scalar_columns_) {
+    inputs.emplace_back(scalar_column_view{col->view()});
+  }
+  impl_->validate(impl_->source_type_, inputs, impl_->ast_outputs_, {});
+  perform_checks(
+    impl_->source_type_, impl_->is_null_aware_, row_size, inputs, impl_->ast_outputs_, {});
+  return execute_transform({},
+                           impl_->source_type_,
+                           impl_->is_null_aware_,
+                           row_size,
+                           std::optional<void*>{user_data},
+                           inputs,
+                           impl_->ast_outputs_,
+                           {},
+                           &impl_->kernel_,
+                           stream,
+                           mr,
+                           {},
+                           {});
+}
+
 }  // namespace cudf

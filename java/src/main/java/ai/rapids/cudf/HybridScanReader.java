@@ -208,7 +208,8 @@ public class HybridScanReader implements AutoCloseable {
         footerBuffer.getLength(),
         columnNames,
         readBinaryAsString,
-        timeUnit.getTypeId().getNativeId());
+        timeUnit.getTypeId().getNativeId(),
+        opts.getDictionary32Columns());
     this.cleaner = new HybridScanReaderCleaner(handle);
     MemoryCleaner.register(this, cleaner);
     cleaner.addRef();
@@ -235,7 +236,8 @@ public class HybridScanReader implements AutoCloseable {
         metadata.getNativeHandle(),
         opts.getIncludeColumnNames(),
         opts.getReadBinaryAsString(),
-        opts.timeUnit().getTypeId().getNativeId());
+        opts.timeUnit().getTypeId().getNativeId(),
+        opts.getDictionary32Columns());
     this.cleaner = new HybridScanReaderCleaner(handle);
     MemoryCleaner.register(this, cleaner);
     cleaner.addRef();
@@ -899,12 +901,14 @@ public class HybridScanReader implements AutoCloseable {
                                               long footerLength,
                                               String[] columnNames,
                                               boolean[] readBinaryAsString,
-                                              int timeUnitTypeId);
+                                              int timeUnitTypeId,
+                                              String[] dict32Columns);
 
   private static native long createFromMetadata(long metadataHandle,
                                                 String[] columnNames,
                                                 boolean[] readBinaryAsString,
-                                                int timeUnitTypeId);
+                                                int timeUnitTypeId,
+                                                String[] dict32Columns);
 
   private static native void setFilter(long handle, long filterHandle);
 

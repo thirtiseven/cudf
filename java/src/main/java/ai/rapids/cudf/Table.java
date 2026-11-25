@@ -306,11 +306,11 @@ public final class Table implements AutoCloseable {
    * @param timeUnit           return type of TimeStamp in units
    */
   private static native long[] readParquet(String[] filterColumnNames, boolean[] binaryToString, String filePath,
-                                           long[] addrsAndSizes, int timeUnit) throws CudfException;
+                                           long[] addrsAndSizes, int timeUnit, String[] dict32Columns) throws CudfException;
 
   private static native long[] readParquetFromDataSource(String[] filterColumnNames,
                                                          boolean[] binaryToString, int timeUnit,
-                                                         long dataSourceHandle) throws CudfException;
+                                                         long dataSourceHandle, String[] dict32Columns) throws CudfException;
 
   /**
    * Read in Avro formatted data.
@@ -1294,7 +1294,8 @@ public final class Table implements AutoCloseable {
    */
   public static Table readParquet(ParquetOptions opts, File path) {
     return new Table(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId()));
+        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(),
+        opts.getDictionary32Columns()));
   }
 
   /**
@@ -1369,7 +1370,8 @@ public final class Table implements AutoCloseable {
     assert offset >= 0 && offset < buffer.length;
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
     return new Table(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+        null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+        opts.getDictionary32Columns()));
   }
 
   /**
@@ -1387,7 +1389,8 @@ public final class Table implements AutoCloseable {
       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
     }
     return new Table(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+        null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+        opts.getDictionary32Columns()));
   }
 
   /**
@@ -1401,7 +1404,7 @@ public final class Table implements AutoCloseable {
     try {
       return new Table(readParquetFromDataSource(opts.getIncludeColumnNames(),
               opts.getReadBinaryAsString(), opts.timeUnit().typeId.getNativeId(),
-              dataSourceHandle));
+              dataSourceHandle, opts.getDictionary32Columns()));
     } finally {
       DataSourceHelper.destroyWrapperDataSource(dataSourceHandle);
     }

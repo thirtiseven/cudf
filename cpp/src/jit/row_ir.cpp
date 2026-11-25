@@ -873,17 +873,59 @@ void node::emit_code(instance_context& instance, target_info const& info, code_s
         } break;
 
         case opcode::UDF_CALL: {
-          emit_call(std::format("cudf::detail::row_ir::invoke_udf<{}, {}, {}, &::{}, {}>({})",
-                                instance.has_nulls(),
-                                udf_->is_null_aware == null_aware::YES,
-                                error_policy_ == cudf::error_policy::NULLIFY
-                                  ? "cudf::error_policy::NULLIFY"
-                                  : "cudf::error_policy::PROPAGATE",
-                                udf_->symbol,
-                                to_cuda_type(udf_->output_type, false),
-                                cudf::detail::string_join(
-                                  args_, [](auto const& arg) { return arg->get_id(); }, ", ")),
-                    true);
+          if (udf_->symbol.starts_with("lenc_decode_")) {
+            std::string arg_exprs;
+            for (size_t ai = 0; ai < args_.size(); ++ai) {
+              if (ai > 0) { arg_exprs += ", "; }
+              if (instance.has_nulls()) {
+                arg_exprs += "(";
+                arg_exprs += args_[ai]->get_id();
+                arg_exprs += ".value())";
+              } else {
+                arg_exprs += args_[ai]->get_id();
+              }
+            }
+            if (args_.empty()) {
+              sink.emit(std::format("{} {} = _lenc_hoist_{};\n", type, id_, udf_->symbol));
+            } else {
+              auto const out_t = to_cuda_type(udf_->output_type, false);
+              auto const comma = arg_exprs.empty() ? "" : ", ";
+              if (instance.has_nulls()) {
+                sink.emit(std::format(
+                  "{} {} = [&]() -> cuda::std::optional<{}> {{ {} _v{{}}; auto _e = ::{}(&_v, _user_data, _row{}{}); return _e == cudf::errc::SUCCESS ? cuda::std::optional<{}>{{_v}} : cuda::std::nullopt; }}();\n",
+                  type,
+                  id_,
+                  out_t,
+                  out_t,
+                  udf_->symbol,
+                  comma,
+                  arg_exprs,
+                  out_t));
+              } else {
+                sink.emit(std::format(
+                  "{} {} = [&]() -> {} {{ {} _v{{}}; (void)::{}(&_v, _user_data, _row{}{}); return _v; }}();\n",
+                  type,
+                  id_,
+                  out_t,
+                  out_t,
+                  udf_->symbol,
+                  comma,
+                  arg_exprs));
+              }
+            }
+          } else {
+            emit_call(std::format("cudf::detail::row_ir::invoke_udf<{}, {}, {}, &::{}, {}>({})",
+                                  instance.has_nulls(),
+                                  udf_->is_null_aware == null_aware::YES,
+                                  error_policy_ == cudf::error_policy::NULLIFY
+                                    ? "cudf::error_policy::NULLIFY"
+                                    : "cudf::error_policy::PROPAGATE",
+                                  udf_->symbol,
+                                  to_cuda_type(udf_->output_type, false),
+                                  cudf::detail::string_join(
+                                    args_, [](auto const& arg) { return arg->get_id(); }, ", ")),
+                      true);
+          }
         } break;
 
         default: {
@@ -1060,6 +1102,21 @@ bool is_nullable(scalar_input const& in)
 
 bool is_nullable(column_input const& in) { return in.column.nullable(); }
 
+bool has_row_context_udf(std::span<std::unique_ptr<node> const> output_irs)
+{
+  auto check = [](auto const& self, node const& ir) -> bool {
+    if (auto udf = ir.get_udf(); udf && udf->symbol.starts_with("lenc_decode_")) { return true; }
+    for (auto const& arg : ir.get_args()) {
+      if (self(self, *arg)) { return true; }
+    }
+    return false;
+  };
+  for (auto const& ir : output_irs) {
+    if (check(check, *ir)) { return true; }
+  }
+  return false;
+}
+
 void declare_udfs(std::span<std::unique_ptr<node> const> output_irs, code_sink& sink)
 {
   auto by_symbol = [](ast::jit::udf const& lhs, ast::jit::udf const& rhs) {
@@ -1089,6 +1146,9 @@ void declare_udfs(std::span<std::unique_ptr<node> const> output_irs, code_sink& 
   for (auto const& udf : udfs) {
     auto params =
       std::format("{}* out", to_cuda_type(udf.output_type, udf.is_null_aware == null_aware::YES));
+    if (udf.symbol.starts_with("lenc_decode_")) {
+      params += ", void* _user_data, cudf::size_type _row";
+    }
     params +=
       cudf::detail::string_join(udf.input_types, [&, index = 0](data_type input_type) mutable {
         return std::format(
@@ -1158,6 +1218,11 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
 
   std::vector<std::string> arg_decls;
 
+  if (has_row_context_udf(output_irs_)) {
+    arg_decls.emplace_back("void* _user_data");
+    arg_decls.emplace_back("cudf::size_type _row");
+  }
+
   for (size_t i = 0; i < instance_.output_vars_.size(); ++i) {
     arg_decls.emplace_back(output_decl(i));
   }
@@ -1184,6 +1249,31 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
   sink.emit(std::format("__device__ cudf::errc {}(", function_name));
   sink.emit(args_decl);
   sink.emit(")\n{\n");
+  if (has_row_context_udf(output_irs_)) {
+    // Hoist each unique zero-arg lenc_decode_*_sK once per row at kernel entry so wide
+    // multi-branch CASE WHEN / multi-output expressions decode each compressed column ONCE
+    // in registers without duplicating bit-unpack code across branches!
+    std::map<std::string, data_type> hoisted_lenc;
+    auto collect_hoist = [&](auto const& self, node const& ir) -> void {
+      for (auto const& arg : ir.get_args()) { self(self, *arg); }
+      if (auto udf = ir.get_udf(); udf && udf->symbol.starts_with("lenc_decode_") && ir.get_args().empty()) {
+        hoisted_lenc.emplace(udf->symbol, udf->output_type);
+      }
+    };
+    for (auto const& ir : output_irs_) { collect_hoist(collect_hoist, *ir); }
+    for (auto const& [sym, dt] : hoisted_lenc) {
+      auto const out_t = to_cuda_type(dt, false);
+      if (instance_.has_nulls()) {
+        sink.emit(std::format(
+          "auto const _lenc_hoist_{} = [&]() -> cuda::std::optional<{}> {{ {} _v{{}}; auto _e = ::{}(&_v, _user_data, _row); return _e == cudf::errc::SUCCESS ? cuda::std::optional<{}>{{_v}} : cuda::std::nullopt; }}();\n",
+          sym, out_t, out_t, sym, out_t));
+      } else {
+        sink.emit(std::format(
+          "auto const _lenc_hoist_{} = [&]() -> {} {{ {} _v{{}}; (void)::{}(&_v, _user_data, _row); return _v; }}();\n",
+          sym, out_t, out_t, sym));
+      }
+    }
+  }
   for (auto& ir : output_irs_) {
     ir->emit_code(instance_, target, sink);
   }
@@ -1254,20 +1344,22 @@ transform_args ast_converter::compute_table(
     outputs.push_back(transform_output{.type        = converter.output_irs_[i]->get_type(),
                                        .nullability = output_nullabilities[i]});
   }
-  auto row_size = std::max({left_table.num_rows(), right_table.num_rows()});
-  auto result   = transform_args{.scalar_columns       = std::move(scalar_columns),
-                                 .input_table_sources  = std::move(table_sources),
-                                 .input_column_indices = std::move(column_indices),
-                                 .udf                  = std::move(code),
-                                 .source_type          = cudf::udf_source_type::CUDA,
-                                 .is_null_aware        = is_null_aware,
-                                 .user_data            = std::nullopt,
-                                 .inputs               = inputs,
-                                 .outputs              = std::move(outputs),
-                                 .string_offsets{},
-                                 .row_size       = row_size,
-                                 .udf_expression = std::string{function_name},
-                                 .lto_fragments  = fragments};
+  auto const uses_row_ctx = has_row_context_udf(converter.output_irs_);
+  auto row_size           = std::max({left_table.num_rows(), right_table.num_rows()});
+  auto result             = transform_args{.scalar_columns       = std::move(scalar_columns),
+                                           .input_table_sources  = std::move(table_sources),
+                                           .input_column_indices = std::move(column_indices),
+                                           .udf                  = std::move(code),
+                                           .source_type          = cudf::udf_source_type::CUDA,
+                                           .is_null_aware        = is_null_aware,
+                                           .user_data =
+                                             uses_row_ctx ? std::optional<void*>{nullptr} : std::nullopt,
+                                           .inputs         = inputs,
+                                           .outputs        = std::move(outputs),
+                                           .string_offsets{},
+                                           .row_size       = row_size,
+                                           .udf_expression = std::string{function_name},
+                                           .lto_fragments  = fragments};
   if (get_context().dump_codegen()) {
     std::cout << "Generated code for transform: \n" << result.udf << std::endl;
   }

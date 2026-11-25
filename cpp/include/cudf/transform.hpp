@@ -231,6 +231,12 @@ struct transform_program {
   std::unique_ptr<table> run(table_view const& table,
                              cuda::stream_ref stream   = cudf::get_default_stream(),
                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+  std::unique_ptr<table> run_with_user_data(
+    void* user_data,
+    size_type row_size,
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 };
 
 /**

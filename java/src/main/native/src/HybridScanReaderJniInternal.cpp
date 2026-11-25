@@ -16,13 +16,18 @@ namespace hybrid_scan {
 
 cudf::io::parquet_reader_options build_options(JNIEnv* env,
                                                jobjectArray j_column_names,
-                                               jint time_unit_type_id)
+                                               jint time_unit_type_id,
+                                               jobjectArray j_dict32_cols)
 {
   cudf::io::parquet_reader_options_builder builder;
 
   cudf::jni::native_jstringArray names(env, j_column_names);
   if (!names.is_null() && names.size() > 0) {
     builder = builder.column_names(names.as_cpp_vector());
+  }
+  cudf::jni::native_jstringArray dict32_cols(env, j_dict32_cols);
+  if (!dict32_cols.is_null() && dict32_cols.size() > 0) {
+    builder = builder.dictionary32_columns(dict32_cols.as_cpp_vector());
   }
 
   return builder.convert_strings_to_categories(false)

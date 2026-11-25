@@ -20,6 +20,7 @@ public class ParquetOptions extends ColumnFilterOptions {
 
   private final DType unit;
   private final boolean[] readBinaryAsString;
+  private final String[] dictionary32Columns;
 
   private ParquetOptions(Builder builder) {
     super(builder);
@@ -28,6 +29,7 @@ public class ParquetOptions extends ColumnFilterOptions {
     for (int i = 0 ; i < builder.binaryAsStringColumns.size() ; i++) {
       readBinaryAsString[i] = builder.binaryAsStringColumns.get(i);
     }
+    dictionary32Columns = builder.dictionary32Columns.toArray(new String[0]);
   }
 
   DType timeUnit() {
@@ -38,6 +40,10 @@ public class ParquetOptions extends ColumnFilterOptions {
     return readBinaryAsString;
   }
 
+  public String[] getDictionary32Columns() {
+    return dictionary32Columns;
+  }
+
   public static ParquetOptions.Builder builder() {
     return new Builder();
   }
@@ -45,6 +51,23 @@ public class ParquetOptions extends ColumnFilterOptions {
   public static class Builder extends ColumnFilterOptions.Builder<Builder> {
     private DType unit = DType.EMPTY;
     final List<Boolean> binaryAsStringColumns = new ArrayList<>();
+    final List<String> dictionary32Columns = new ArrayList<>();
+
+    public Builder withDictionary32Columns(String... names) {
+      if (names != null) {
+        for (String name : names) {
+          dictionary32Columns.add(name);
+        }
+      }
+      return this;
+    }
+
+    public Builder withDictionary32Columns(Collection<String> names) {
+      if (names != null) {
+        dictionary32Columns.addAll(names);
+      }
+      return this;
+    }
 
     /**
      * Specify the time unit to use when returning timestamps.

@@ -7,6 +7,7 @@
 #include "jni_compiled_expr.hpp"
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/ast/jit/udf.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
@@ -127,6 +128,7 @@ enum class jni_serialized_expression_type : int8_t {
   COLUMN_NAME_REFERENCE = 5,
   JIT_OPERATION         = 6,
   TERNARY_OPERATION     = 7,
+  JIT_UDF_OPERATION     = 8,
 };
 
 /**
@@ -534,6 +536,28 @@ cudf::ast::expression const& compile_jit_expression(cudf::jni::ast::compiled_exp
     });
 }
 
+cudf::ast::expression const& compile_jit_udf_expression(
+  cudf::jni::ast::compiled_expr& compiled_expr, jni_serialized_ast& jni_ast)
+{
+  auto symbol   = jni_ast.read<std::string>();
+  auto out_type = jni_ast.read_cudf_type();
+  auto arity    = static_cast<int32_t>(jni_ast.read_byte());
+  std::vector<cudf::data_type> in_types;
+  std::vector<std::reference_wrapper<cudf::ast::expression const>> args;
+  in_types.reserve(arity);
+  args.reserve(arity);
+  for (int32_t i = 0; i < arity; ++i) {
+    in_types.push_back(jni_ast.read_cudf_type());
+    args.emplace_back(compile_expression(compiled_expr, jni_ast));
+  }
+  cudf::ast::jit::udf fn{
+    std::move(symbol), true, out_type, std::move(in_types), cudf::null_aware::NO};
+  return compiled_expr.add_jit_expression(
+    [&](cudf::ast::tree& tree) -> cudf::ast::expression const& {
+      return cudf::ast::jit::call(tree, std::move(fn), std::move(args), cudf::error_policy::PROPAGATE);
+    });
+}
+
 /** Decode a serialized AST expression by reading the expression type and dispatching */
 cudf::ast::expression const& compile_expression(cudf::jni::ast::compiled_expr& compiled_expr,
                                                 jni_serialized_ast& jni_ast)
@@ -556,6 +580,8 @@ cudf::ast::expression const& compile_expression(cudf::jni::ast::compiled_expr& c
       return compile_ternary_expression(compiled_expr, jni_ast);
     case jni_serialized_expression_type::JIT_OPERATION:
       return compile_jit_expression(compiled_expr, jni_ast);
+    case jni_serialized_expression_type::JIT_UDF_OPERATION:
+      return compile_jit_udf_expression(compiled_expr, jni_ast);
     default: throw std::invalid_argument("data is not a serialized AST expression");
   }
 }

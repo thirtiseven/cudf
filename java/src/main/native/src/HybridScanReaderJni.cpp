@@ -36,7 +36,8 @@ Java_ai_rapids_cudf_HybridScanReader_createFromFooter(JNIEnv* env,
                                                       jlong footer_length,
                                                       jobjectArray j_column_names,
                                                       jbooleanArray j_binary_as_str,
-                                                      jint time_unit_type_id)
+                                                      jint time_unit_type_id,
+                                                      jobjectArray j_dict32_cols)
 {
   JNI_NULL_CHECK(env, footer_address, "footer address is null", 0);
   JNI_TRY
@@ -44,7 +45,7 @@ Java_ai_rapids_cudf_HybridScanReader_createFromFooter(JNIEnv* env,
     cudf::jni::auto_set_device(env);
     auto const len = checked_size_t(env, footer_length, "footerLength");
     (void)j_binary_as_str;
-    auto opts              = build_options(env, j_column_names, time_unit_type_id);
+    auto opts              = build_options(env, j_column_names, time_unit_type_id, j_dict32_cols);
     auto const* footer_ptr = reinterpret_cast<uint8_t const*>(footer_address);
     std::span<uint8_t const> footer_bytes{footer_ptr, len};
     auto wrapper = std::make_unique<hybrid_scan_reader_wrapper>(footer_bytes, std::move(opts));
@@ -59,14 +60,15 @@ Java_ai_rapids_cudf_HybridScanReader_createFromMetadata(JNIEnv* env,
                                                         jlong metadata_handle,
                                                         jobjectArray j_column_names,
                                                         jbooleanArray j_binary_as_str,
-                                                        jint time_unit_type_id)
+                                                        jint time_unit_type_id,
+                                                        jobjectArray j_dict32_cols)
 {
   JNI_NULL_CHECK(env, metadata_handle, "metadata handle is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     (void)j_binary_as_str;
-    auto opts            = build_options(env, j_column_names, time_unit_type_id);
+    auto opts            = build_options(env, j_column_names, time_unit_type_id, j_dict32_cols);
     auto const* metadata = reinterpret_cast<exp_pq::hybrid_scan_metadata const*>(metadata_handle);
     auto wrapper         = std::make_unique<hybrid_scan_reader_wrapper>(*metadata, std::move(opts));
     return reinterpret_cast<jlong>(wrapper.release());

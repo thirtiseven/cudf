@@ -208,6 +208,13 @@ public class CompiledExpression implements AutoCloseable {
     return cleaner.nativeHandle;
   }
 
+  public long getJitNativeHandle() {
+    if (mode != CompilationMode.JIT) {
+      throw new IllegalStateException("Expression was not compiled for JIT");
+    }
+    return cleaner.nativeHandle;
+  }
+
   private static native long compile(byte[] serializedExpression);
   private static native long compileJit(byte[] serializedExpression);
   private static native long computeColumn(long astHandle, long tableHandle);

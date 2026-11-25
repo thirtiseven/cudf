@@ -23,7 +23,8 @@ public abstract class AstExpression {
     BINARY_EXPRESSION(4),
     COLUMN_NAME_REFERENCE(5),
     JIT_EXPRESSION(6),
-    TERNARY_EXPRESSION(7);
+    TERNARY_EXPRESSION(7),
+    JIT_UDF_EXPRESSION(8);
 
     private final byte nativeId;
 
