@@ -616,6 +616,15 @@ public final class Table implements AutoCloseable {
                                                     long condition,
                                                     int joinKind) throws CudfException;
 
+  private static native long[] filterJoinGatherMapsJit(long leftGatherMapAddress,
+                                                       long leftGatherMapLength,
+                                                       long rightGatherMapAddress,
+                                                       long rightGatherMapLength,
+                                                       long leftTable,
+                                                       long rightTable,
+                                                       long condition,
+                                                       int joinKind) throws CudfException;
+
   private static native long[] leftSemiJoinGatherMap(long leftKeys, long rightKeys,
                                                      boolean compareNullsEqual) throws CudfException;
 
@@ -2845,6 +2854,25 @@ public final class Table implements AutoCloseable {
         rightGatherMap.getBufferAddress(), rightLength,
         leftTable.getNativeView(), rightTable.getNativeView(),
         condition.getNativeHandle(), joinKind.nativeId);
+    return buildJoinGatherMaps(gatherMapData);
+  }
+
+  public static GatherMap[] filterJoinGatherMapsJit(GatherMap leftGatherMap,
+                                                    GatherMap rightGatherMap,
+                                                    Table leftTable,
+                                                    Table rightTable,
+                                                    CompiledExpression jitCondition,
+                                                    JoinKind joinKind) {
+    long leftLength = leftGatherMap.getBufferLength();
+    long rightLength = rightGatherMap.getBufferLength();
+    if (leftLength != rightLength) {
+      throw new IllegalArgumentException("left and right gather maps must have the same length");
+    }
+    long[] gatherMapData = filterJoinGatherMapsJit(
+        leftGatherMap.getBufferAddress(), leftLength,
+        rightGatherMap.getBufferAddress(), rightLength,
+        leftTable.getNativeView(), rightTable.getNativeView(),
+        jitCondition.getJitNativeHandle(), joinKind.nativeId);
     return buildJoinGatherMaps(gatherMapData);
   }
 
