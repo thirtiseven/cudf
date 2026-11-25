@@ -101,6 +101,11 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
     return new DeviceMemoryBuffer(address, lengthInBytes, rmmBufferAddress);
   }
 
+  public static DeviceMemoryBuffer fromExternalCleaner(
+      long address, long lengthInBytes, MemoryBufferCleaner cleaner) {
+    return new DeviceMemoryBuffer(address, lengthInBytes, cleaner);
+  }
+
   DeviceMemoryBuffer(long address, long lengthInBytes, MemoryBufferCleaner cleaner) {
     super(address, lengthInBytes, cleaner);
   }
