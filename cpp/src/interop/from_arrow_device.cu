@@ -68,7 +68,7 @@ struct dispatch_from_arrow_device {
   {
     size_type const num_rows   = input->length;
     size_type const offset     = input->offset;
-    size_type const null_count = input->null_count;
+    size_type const null_count = skip_mask ? 0 : input->null_count;
     bitmask_type const* null_mask =
       skip_mask ? nullptr : static_cast<bitmask_type const*>(input->buffers[validity_buffer_idx]);
     auto data_buffer = input->buffers[fixed_width_data_buffer_idx];
@@ -164,7 +164,7 @@ dispatch_tuple_t dispatch_from_arrow_device::operator()<cudf::string_view>(
   }
 
   auto const size       = static_cast<size_type>(input->length);
-  auto const null_count = static_cast<size_type>(input->null_count);
+  auto const null_count = skip_mask ? size_type{0} : static_cast<size_type>(input->null_count);
   auto const offset     = static_cast<size_type>(input->offset);
 
   owned_columns_t owned;
