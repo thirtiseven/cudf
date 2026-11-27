@@ -35,8 +35,8 @@ namespace whole_stage {
 
 constexpr uint32_t kMaxStageFactCols    = 24u;
 constexpr uint32_t kMaxStageDims        = 6u;
-constexpr uint32_t kMaxStageDimCols     = 16u;
-constexpr uint32_t kMaxStageGroupKeys   = 8u;   // up to 8 x 64-bit group keys
+constexpr uint32_t kMaxStageDimCols     = 24u;
+constexpr uint32_t kMaxStageGroupKeys   = 12u;  // up to 12 x 64-bit group keys (covers Q67 9-key ROLLUP!)
 constexpr uint32_t kMaxStageAggs        = 32u;
 
 /**

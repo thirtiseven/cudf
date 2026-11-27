@@ -234,8 +234,8 @@ struct alignas(8) WsStageArgs {
   uint32_t ht_max_load;   // 65% of capacity
   // Native Open-Addressing Hash-Agg Sink device buffers
   uint32_t* ht_state;     // 0 = empty, 1 = claiming, 2 = occupied
-  uint64_t* ht_keys;      // [capacity * kMaxStageGroupKeys]
-  uint8_t* ht_null_bits;  // [capacity] (bit k = 1 if group key k is NULL)
+  uint64_t* ht_keys;      // [capacity * nk]
+  uint16_t* ht_null_bits; // [capacity] (bit k = 1 if group key k is NULL)
   double* ht_f64;         // [capacity * num_aggs]
   long long* ht_i64;      // [capacity * num_aggs]
   unsigned long long* ht_cnt;  // [capacity * num_aggs]
@@ -294,7 +294,7 @@ template <typename T>
 __global__ void ws_extract_key_col_kernel(uint32_t const* occupied_slots,
                                           uint32_t n_occ,
                                           uint64_t const* ht_keys,
-                                          uint8_t const* ht_null_bits,
+                                          uint16_t const* ht_null_bits,
                                           uint32_t num_keys,
                                           uint32_t key_idx,
                                           T* out_data,
@@ -514,8 +514,8 @@ typedef unsigned long long uint64_t;
 
 #define WS_MAX_FACT_COLS 24
 #define WS_MAX_DIMS 6
-#define WS_MAX_DIM_COLS 16
-#define WS_MAX_GROUP_KEYS 8
+#define WS_MAX_DIM_COLS 24
+#define WS_MAX_GROUP_KEYS 12
 
 struct __align__(8) WsColSource {
   uint8_t kind;
@@ -567,7 +567,7 @@ struct __align__(8) WsStageArgs {
   uint32_t ht_max_load;
   uint32_t* ht_state;
   uint64_t* ht_keys;
-  uint8_t* ht_null_bits;
+  uint16_t* ht_null_bits;
   double* ht_f64;
   long long* ht_i64;
   unsigned long long* ht_cnt;
@@ -964,9 +964,9 @@ __device__ __forceinline__ void ws_atomic_max_i64(long long* addr, long long val
   } while (assumed != old);
 }
 
-// Native GPU Open-Addressing Hash-Agg Upsert (up to 8 group keys; returns slot >= 0, or -1 on >65% load!)
+// Native GPU Open-Addressing Hash-Agg Upsert (up to 12 group keys; returns slot >= 0, or -1 on load overflow!)
 __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
-    const WsStageArgs* a, const uint64_t* keys, uint8_t nbits) {
+    const WsStageArgs* a, const uint64_t* keys, uint16_t nbits) {
   uint32_t nk = a->num_group_keys;
   if (nk == 0u) {
     if (a->ht_state[0] != 2u) {
@@ -1022,6 +1022,94 @@ __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
   }
   *a->overflow_flag = 1u;
   return -1;
+}
+
+// High-Card Agg Step 2: Lock-Free 256-Slot Block Shared-Mem Hot-Key Pre-Agg Cache (~6 KiB SRAM/block)!
+// Absorbs skewed & ROLLUP top-level NULL key contention into 15 TB/s SMEM with zero deadlock!
+struct WsSmemHotCacheI64 {
+  int32_t slot[256];
+  long long sum[256];
+  unsigned long long cnt[256];
+};
+__device__ __forceinline__ void ws_smem_init_i64(WsSmemHotCacheI64& sm) {
+  for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
+    sm.slot[i] = -1;
+    sm.sum[i] = 0LL;
+    sm.cnt[i] = 0ULL;
+  }
+  __syncthreads();
+}
+__device__ __forceinline__ void ws_smem_acc_i64(
+    WsSmemHotCacheI64& sm, const WsStageArgs* a, int32_t gslot, uint32_t agg_idx, int64_t val, bool is_sum) {
+  uint32_t h = ((uint32_t)gslot * 2654435761u) >> 24;
+  int32_t cur = sm.slot[h];
+  if (cur == -1) {
+    int32_t prev = atomicCAS(&sm.slot[h], -1, gslot);
+    cur = (prev == -1) ? gslot : prev;
+  }
+  if (cur == gslot) {
+    if (is_sum) atomicAdd((unsigned long long*)&sm.sum[h], (unsigned long long)val);
+    atomicAdd(&sm.cnt[h], 1ULL);
+  } else {
+    uint32_t off = (uint32_t)gslot * a->num_aggs + agg_idx;
+    if (is_sum) atomicAdd((unsigned long long*)&a->ht_i64[off], (unsigned long long)val);
+    atomicAdd(&a->ht_cnt[off], 1ULL);
+  }
+}
+__device__ __forceinline__ void ws_smem_flush_i64(
+    WsSmemHotCacheI64& sm, const WsStageArgs* a, uint32_t agg_idx, bool is_sum) {
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
+    int32_t s = sm.slot[i];
+    if (s >= 0 && sm.cnt[i] > 0ULL) {
+      uint32_t off = (uint32_t)s * a->num_aggs + agg_idx;
+      if (is_sum) atomicAdd((unsigned long long*)&a->ht_i64[off], (unsigned long long)sm.sum[i]);
+      atomicAdd(&a->ht_cnt[off], sm.cnt[i]);
+    }
+  }
+}
+
+struct WsSmemHotCacheF64 {
+  int32_t slot[256];
+  double sum[256];
+  unsigned long long cnt[256];
+};
+__device__ __forceinline__ void ws_smem_init_f64(WsSmemHotCacheF64& sm) {
+  for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
+    sm.slot[i] = -1;
+    sm.sum[i] = 0.0;
+    sm.cnt[i] = 0ULL;
+  }
+  __syncthreads();
+}
+__device__ __forceinline__ void ws_smem_acc_f64(
+    WsSmemHotCacheF64& sm, const WsStageArgs* a, int32_t gslot, uint32_t agg_idx, double val) {
+  uint32_t h = ((uint32_t)gslot * 2654435761u) >> 24;
+  int32_t cur = sm.slot[h];
+  if (cur == -1) {
+    int32_t prev = atomicCAS(&sm.slot[h], -1, gslot);
+    cur = (prev == -1) ? gslot : prev;
+  }
+  if (cur == gslot) {
+    atomicAdd(&sm.sum[h], val);
+    atomicAdd(&sm.cnt[h], 1ULL);
+  } else {
+    uint32_t off = (uint32_t)gslot * a->num_aggs + agg_idx;
+    atomicAdd(&a->ht_f64[off], val);
+    atomicAdd(&a->ht_cnt[off], 1ULL);
+  }
+}
+__device__ __forceinline__ void ws_smem_flush_f64(
+    WsSmemHotCacheF64& sm, const WsStageArgs* a, uint32_t agg_idx) {
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
+    int32_t s = sm.slot[i];
+    if (s >= 0 && sm.cnt[i] > 0ULL) {
+      uint32_t off = (uint32_t)s * a->num_aggs + agg_idx;
+      atomicAdd(&a->ht_f64[off], sm.sum[i]);
+      atomicAdd(&a->ht_cnt[off], sm.cnt[i]);
+    }
+  }
 }
 
 // Exact Spark Murmur3_x86_32 (seed = 42) + nonNegativeMod for Fused Stage Hash-Partitioning!
@@ -1437,7 +1525,7 @@ struct hash_agg_task_state {
   rmm::device_uvector<uint8_t> d_agg_kinds;
   rmm::device_uvector<uint32_t> ht_state;
   rmm::device_uvector<uint64_t> ht_keys;
-  rmm::device_uvector<uint8_t> ht_null_bits;
+  rmm::device_uvector<uint16_t> ht_null_bits;
   rmm::device_uvector<double> ht_f64;
   rmm::device_uvector<long long> ht_i64;
   rmm::device_uvector<unsigned long long> ht_cnt;
@@ -1473,7 +1561,7 @@ struct hash_agg_task_state {
     if (kd.empty()) {
       cap = 1u;
     } else {
-      while (cap < init_cap && cap < (1u << 21)) { cap <<= 1u; }
+      while (cap < init_cap && cap < (1u << 23)) { cap <<= 1u; }
     }
     capacity = cap;
     max_load = (cap == 1u) ? 1u : static_cast<uint32_t>(cap * 0.55);
@@ -1692,12 +1780,12 @@ void add_batch_whole_stage_agg(hash_agg_task_state& state,
     stream.sync();
     if (h_ovf == 0u) { return; }
 
-    // Load factor > 65%: flush occupied groups cleanly, jump to 2M slots to avoid repeated flushes!
+    // High-Card Agg Step 1: Grow cleanly up to 8M slots (1 << 23) to eliminate flush/rescan churn!
     auto flushed = state.extract_occupied_table(stream, mr);
     if (flushed->num_rows() > 0) { state.flushed_tables.push_back(std::move(flushed)); }
-    if (state.capacity < (1u << 21)) {
-      state.capacity = std::min<uint32_t>(std::max<uint32_t>(state.capacity << 2u, 1u << 20), 1u << 21);
-      state.max_load = static_cast<uint32_t>(state.capacity * 0.65);
+    if (state.capacity < (1u << 23)) {
+      state.capacity = std::min<uint32_t>(std::max<uint32_t>(state.capacity << 2u, 1u << 20), 1u << 23);
+      state.max_load = static_cast<uint32_t>(state.capacity * 0.55);
       state.allocate_and_reset(stream);
     } else {
       state.reset_buffers(stream);
