@@ -54,6 +54,7 @@ enum class source_kind : uint8_t {
   VORTEX_BITPACKED_FOR = 7,  // FastLanes 1024-row bitpacked + FoR reference
   VORTEX_ALP           = 8,  // Vortex ALP float/double (+ sparse patches)
   VORTEX_FSST          = 9,  // FSST 255-entry symbol table + codes + offsets (register ByteStream)
+  CONSTANT             = 10, // Scalar constant column (e.g. Hive partition column value, zero HBM!)
 };
 
 /**
@@ -125,6 +126,14 @@ col_source_desc make_vortex_fsst_source(uint64_t const* symbols,
                                         uint8_t offset_width,
                                         uint32_t const* null_mask,
                                         uint32_t num_rows);
+
+/**
+ * Build a zero-HBM scalar CONSTANT column source (e.g. Hive partition column like ss_sold_date_sk).
+ */
+col_source_desc make_constant_i64_source(int64_t val,
+                                         bool is_null,
+                                         uint8_t elem_width,
+                                         uint32_t num_rows);
 
 /**
  * Device-visible broadcast probe table descriptor (L2 Direct-Address LUT or Chained Open-Addressing Hash).
@@ -260,6 +269,21 @@ stage_partition_result run_whole_stage_partition_scatter(
   std::vector<col_source_desc> const& dim_payload_sources,
   std::vector<cudf::data_type> const& out_dtypes,
   int32_t num_partitions,
+  cuda::stream_ref stream           = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
+/**
+ * MaterializeSink: 2-pass (block-aggregated count + compact scatter) Whole-Stage execution
+ * directly into output cudf::table (subsumes FusedStarJoin Materialize + Filter/Project/SHJ).
+ */
+std::unique_ptr<cudf::table> run_whole_stage_materialize(
+  whole_stage_program& count_prog,
+  whole_stage_program& scatter_prog,
+  std::vector<col_source_desc> const& fact_sources,
+  uint32_t num_rows,
+  std::vector<broadcast_probe_table const*> const& probe_tables,
+  std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<cudf::data_type> const& out_dtypes,
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 

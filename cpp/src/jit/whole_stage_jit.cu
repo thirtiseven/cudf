@@ -577,6 +577,7 @@ struct __align__(8) WsStageArgs {
 };
 
 __device__ __forceinline__ bool ws_valid(const WsColSource& c, uint32_t row) {
+  if (c.kind == 10u) return c.has_nulls == 0u;  // CONSTANT scalar source: has_nulls=1 => SQL NULL
   if (!c.has_nulls || c.null_mask == nullptr) return true;
   uint32_t bit = row + c.col_offset;
   return ((c.null_mask[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
@@ -665,6 +666,7 @@ __device__ __forceinline__ int64_t ws_unpack_vortex_bp(const WsColSource& c, uin
 }
 
 __device__ __forceinline__ int64_t ws_load_i64(const WsColSource& c, uint32_t row) {
+  if (c.kind == 10u) return c.for_ref_val;
   if (c.kind == 6u) return ws_unpack_for256(c, row);
   if (c.kind == 7u) return ws_unpack_vortex_bp(c, row);
   uint32_t idx = row + c.col_offset;
@@ -675,6 +677,7 @@ __device__ __forceinline__ int64_t ws_load_i64(const WsColSource& c, uint32_t ro
 }
 
 __device__ __forceinline__ int32_t ws_load_i32(const WsColSource& c, uint32_t row) {
+  if (c.kind == 10u) return (int32_t)c.for_ref_val;
   if (c.kind == 6u) return (int32_t)ws_unpack_for256(c, row);
   if (c.kind == 7u) return (int32_t)ws_unpack_vortex_bp(c, row);
   uint32_t idx = row + c.col_offset;
@@ -691,6 +694,7 @@ __device__ __forceinline__ int32_t ws_load_i32(const WsColSource& c, uint32_t ro
 }
 
 __device__ __forceinline__ double ws_load_f64(const WsColSource& c, uint32_t row) {
+  if (c.kind == 10u) return c.inv_scale;
   if (c.kind == 6u) return (double)ws_unpack_for256(c, row) * c.inv_scale;
   if (c.kind == 7u || c.kind == 8u) return (double)ws_unpack_vortex_bp(c, row) * c.inv_scale;
   uint32_t idx = row + c.col_offset;
@@ -699,6 +703,7 @@ __device__ __forceinline__ double ws_load_f64(const WsColSource& c, uint32_t row
 }
 
 __device__ __forceinline__ float ws_load_f32(const WsColSource& c, uint32_t row) {
+  if (c.kind == 10u) return (float)c.inv_scale;
   if (c.kind == 6u) return (float)((double)ws_unpack_for256(c, row) * c.inv_scale);
   if (c.kind == 7u || c.kind == 8u) return (float)((double)ws_unpack_vortex_bp(c, row) * c.inv_scale);
   return ((const float*)c.raw_ptr)[row + c.col_offset];
@@ -1176,6 +1181,21 @@ col_source_desc make_vortex_fsst_source(uint64_t const* symbols,
   cd.fsst_codes    = codes;
   cd.fsst_offsets  = offsets;
   cd.num_rows      = num_rows;
+  return cd;
+}
+
+col_source_desc make_constant_i64_source(int64_t val,
+                                         bool is_null,
+                                         uint8_t elem_width,
+                                         uint32_t num_rows)
+{
+  col_source_desc cd{};
+  cd.kind        = static_cast<uint8_t>(source_kind::CONSTANT);
+  cd.has_nulls   = is_null ? 1u : 0u;
+  cd.elem_width  = elem_width;
+  cd.for_ref_val = val;
+  cd.inv_scale   = static_cast<double>(val);
+  cd.num_rows    = num_rows;
   return cd;
 }
 
@@ -1944,6 +1964,24 @@ stage_partition_result run_whole_stage_partition_scatter(
   }
   res.partitioned_table = std::make_unique<cudf::table>(std::move(out_cols));
   return res;
+}
+
+std::unique_ptr<cudf::table> run_whole_stage_materialize(
+  whole_stage_program& count_prog,
+  whole_stage_program& scatter_prog,
+  std::vector<col_source_desc> const& fact_sources,
+  uint32_t num_rows,
+  std::vector<broadcast_probe_table const*> const& probe_tables,
+  std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<cudf::data_type> const& out_dtypes,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  // Single-partition specialization of run_whole_stage_partition_scatter:
+  // 2-pass count + compact scatter directly into output cudf::table (zero intermediate HBM!)
+  auto res = run_whole_stage_partition_scatter(
+    count_prog, scatter_prog, fact_sources, num_rows, probe_tables, dim_payload_sources, out_dtypes, 1, stream, mr);
+  return std::move(res.partitioned_table);
 }
 
 }  // namespace whole_stage
