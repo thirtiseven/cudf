@@ -1154,6 +1154,29 @@ __device__ __forceinline__ int32_t ws_spark_part_id(uint32_t hash_val, int32_t n
   return (r < 0) ? (r + num_parts) : r;
 }
 
+// Warp-aggregated atomic helpers for peak coalesced MaterializeSink bandwidth (32x fewer atomics!)
+__device__ __forceinline__ uint32_t ws_warp_alloc_slot(uint32_t* counter) {
+  uint32_t mask = __activemask();
+  int32_t leader = __ffs(mask) - 1;
+  int32_t lane = (int32_t)(threadIdx.x & 31u);
+  uint32_t total = (uint32_t)__popc(mask);
+  uint32_t rank = (uint32_t)__popc(mask & ((1u << lane) - 1u));
+  uint32_t base = 0u;
+  if (lane == leader) { base = atomicAdd(counter, total); }
+  base = __shfl_sync(mask, base, leader);
+  return base + rank;
+}
+
+__device__ __forceinline__ void ws_warp_add_count(uint32_t* counter, uint32_t val) {
+  uint32_t mask = __activemask();
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_down_sync(mask, val, offset);
+  }
+  if ((threadIdx.x & 31u) == 0u && val > 0u) {
+    atomicAdd(counter, val);
+  }
+}
+
 struct __align__(8) WsPartScatterArgs {
   WsColSource fact_cols[WS_MAX_FACT_COLS];
   WsProbeTable dims[WS_MAX_DIMS];
