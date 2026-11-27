@@ -582,31 +582,86 @@ __device__ __forceinline__ bool ws_valid(const WsColSource& c, uint32_t row) {
   return ((c.null_mask[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
 }
 
+__device__ __forceinline__ uint32_t ws_ld_u32_u(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+__device__ __forceinline__ uint64_t ws_ld_u64_u(const uint8_t* p) {
+  return (uint64_t)ws_ld_u32_u(p) | ((uint64_t)ws_ld_u32_u(p + 4) << 32);
+}
+
 __device__ __forceinline__ int64_t ws_unpack_for256(const WsColSource& c, uint32_t row) {
   uint32_t b = row >> 8;
   uint32_t bw = c.bit_widths[b];
-  int64_t base = c.min_vals[b];
+  int64_t base = (int64_t)ws_ld_u64_u(((const uint8_t*)c.min_vals) + (size_t)b * 8u);
   if (bw == 0u) return base;
   uint32_t local = row & 255u;
   uint32_t bp = local * bw;
-  uint32_t wi = c.blk_word_offs[b] + (bp >> 6);
+  uint32_t wi = ws_ld_u32_u(((const uint8_t*)c.blk_word_offs) + (size_t)b * 4u) + (bp >> 6);
   uint32_t bo = bp & 63u;
-  uint64_t v = c.packed_words[wi] >> bo;
-  if (bo + bw > 64u) v |= c.packed_words[wi + 1u] << (64u - bo);
+  const uint8_t* pw = (const uint8_t*)c.packed_words;
+  uint64_t v = ws_ld_u64_u(pw + (size_t)wi * 8u) >> bo;
+  if (bo + bw > 64u) v |= ws_ld_u64_u(pw + (size_t)(wi + 1u) * 8u) << (64u - bo);
   uint64_t mask = (bw == 64u) ? ~0ULL : ((1ULL << bw) - 1ULL);
   return base + (int64_t)(v & mask);
 }
 
+// Exact FastLanes 1024-element random-access register unpacker (zero shared mem, zero HBM write!)
+// Matches Vortex fastlanes_common.cuh: INDEX(r, lane) = FL_ORDER[r/8]*16 + (r%8)*128 + lane.
 __device__ __forceinline__ int64_t ws_unpack_vortex_bp(const WsColSource& c, uint32_t row) {
   uint32_t bw = (uint32_t)c.bit_width;
   if (bw == 0u) return c.for_ref_val;
-  uint64_t bp = (uint64_t)row * (uint64_t)bw;
-  uint64_t wi = bp >> 6;
-  uint32_t bo = (uint32_t)(bp & 63ULL);
-  uint64_t v = c.packed_words[wi] >> bo;
-  if (bo + bw > 64u) v |= c.packed_words[wi + 1ULL] << (64u - bo);
-  uint64_t mask = (bw == 64u) ? ~0ULL : ((1ULL << bw) - 1ULL);
-  return c.for_ref_val + (int64_t)(v & mask);
+  uint32_t chunk = row >> 10;
+  uint32_t pos = row & 1023u;
+  uint32_t w = (c.extra_flags != 0u) ? c.extra_flags : (uint32_t)c.elem_width;
+  if (w == 4u) {
+    const uint32_t fl_inv4[4] = {0u, 2u, 1u, 3u};
+    uint32_t fl_row = (fl_inv4[(pos >> 5) & 3u] << 3) | (pos >> 7);
+    uint32_t lane = pos & 31u;
+    uint32_t bp = fl_row * bw;
+    uint32_t wi = bp >> 5;
+    uint32_t bo = bp & 31u;
+    const uint32_t* base = ((const uint32_t*)c.packed_words) + (size_t)chunk * (32u * bw);
+    uint32_t v = base[wi * 32u + lane] >> bo;
+    if (bo + bw > 32u) v |= base[(wi + 1u) * 32u + lane] << (32u - bo);
+    uint32_t mask = (bw == 32u) ? ~0u : ((1u << bw) - 1u);
+    return (int64_t)(int32_t)((v & mask) + (uint32_t)c.for_ref_val);
+  }
+  if (w == 8u) {
+    const uint32_t fl_ord[8] = {0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u};
+    uint32_t fl_row = (fl_ord[(pos >> 4) & 7u] << 3) | (pos >> 7);
+    uint32_t lane = pos & 15u;
+    uint32_t bp = fl_row * bw;
+    uint32_t wi = bp >> 6;
+    uint32_t bo = bp & 63u;
+    const uint64_t* base = c.packed_words + (size_t)chunk * (16u * bw);
+    uint64_t v = base[wi * 16u + lane] >> bo;
+    if (bo + bw > 64u) v |= base[(wi + 1u) * 16u + lane] << (64u - bo);
+    uint64_t mask = (bw == 64u) ? ~0ULL : ((1ULL << bw) - 1ULL);
+    return (int64_t)((v & mask) + (uint64_t)c.for_ref_val);
+  }
+  if (w == 2u) {
+    uint32_t fl_row = (((pos >> 6) & 1u) << 3) | (pos >> 7);
+    uint32_t lane = pos & 63u;
+    uint32_t bp = fl_row * bw;
+    uint32_t wi = bp >> 4;
+    uint32_t bo = bp & 15u;
+    const uint16_t* base = ((const uint16_t*)c.packed_words) + (size_t)chunk * (64u * bw);
+    uint32_t v = (uint32_t)base[wi * 64u + lane] >> bo;
+    if (bo + bw > 16u) v |= (uint32_t)base[(wi + 1u) * 64u + lane] << (16u - bo);
+    uint32_t mask = (bw == 16u) ? 0xFFFFu : ((1u << bw) - 1u);
+    return (int64_t)(int16_t)((v & mask) + (uint32_t)c.for_ref_val);
+  }
+  // w == 1 (uint8_t, 128 lanes x 8 rows)
+  uint32_t fl_row = pos >> 7;
+  uint32_t lane = pos & 127u;
+  uint32_t bp = fl_row * bw;
+  uint32_t wi = bp >> 3;
+  uint32_t bo = bp & 7u;
+  const uint8_t* base = ((const uint8_t*)c.packed_words) + (size_t)chunk * (128u * bw);
+  uint32_t v = (uint32_t)base[wi * 128u + lane] >> bo;
+  if (bo + bw > 8u) v |= (uint32_t)base[(wi + 1u) * 128u + lane] << (8u - bo);
+  uint32_t mask = (bw == 8u) ? 0xFFu : ((1u << bw) - 1u);
+  return (int64_t)(int8_t)((v & mask) + (uint32_t)c.for_ref_val);
 }
 
 __device__ __forceinline__ int64_t ws_load_i64(const WsColSource& c, uint32_t row) {
@@ -750,6 +805,92 @@ __device__ __forceinline__ bool ws_fsst_contains(const WsColSource& c, uint32_t 
   return false;
 }
 
+__device__ __forceinline__ uint32_t ws_fsst_byte_len(const WsColSource& c, uint32_t row) {
+  uint64_t ci = ws_fsst_off(c, row), ce = ws_fsst_off(c, row + 1u);
+  uint32_t total = 0u;
+  while (ci < ce) {
+    uint8_t code = c.fsst_codes[ci++];
+    if (code == 255u) { if (ci < ce) { ++ci; ++total; } }
+    else { total += (uint32_t)c.fsst_sym_lens[code]; }
+  }
+  return total;
+}
+
+__device__ __forceinline__ uint64_t ws_fsst_fnv1a64(const WsColSource& c, uint32_t row) {
+  uint64_t h = 14695981039346656037ULL;
+  uint64_t ci = ws_fsst_off(c, row), ce = ws_fsst_off(c, row + 1u);
+  while (ci < ce) {
+    uint8_t code = c.fsst_codes[ci++];
+    if (code == 255u) {
+      if (ci >= ce) break;
+      h ^= (uint64_t)c.fsst_codes[ci++];
+      h *= 1099511628211ULL;
+    } else {
+      uint64_t sym = c.fsst_symbols[code];
+      uint32_t sl = c.fsst_sym_lens[code];
+      for (uint32_t j = 0u; j < sl; ++j) {
+        h ^= (uint64_t)((sym >> (j * 8u)) & 0xFFu);
+        h *= 1099511628211ULL;
+      }
+    }
+  }
+  return h;
+}
+
+// Unified String Predicate Helpers: transparently dispatch between ZERO-HBM VORTEX_FSST (kind==9)
+// and standard uncompressed cuDF STRING (kind==0, fsst_offsets=int32_t* offs, raw_ptr=char* chars)!
+__device__ __forceinline__ bool ws_str_starts_with(const WsColSource& c, uint32_t row,
+                                                    const char* lit, uint32_t lit_len) {
+  if (c.kind == 9u) return ws_fsst_starts_with(c, row, lit, lit_len);
+  const int32_t* offs = (const int32_t*)c.fsst_offsets;
+  uint32_t idx = row + c.col_offset;
+  int32_t beg = offs[idx], end = offs[idx + 1u];
+  if ((uint32_t)(end - beg) < lit_len) return false;
+  const char* s = ((const char*)c.raw_ptr) + beg;
+  for (uint32_t i = 0u; i < lit_len; ++i) {
+    if (s[i] != lit[i]) return false;
+  }
+  return true;
+}
+
+__device__ __forceinline__ bool ws_str_equals(const WsColSource& c, uint32_t row,
+                                               const char* lit, uint32_t lit_len) {
+  if (c.kind == 9u) return ws_fsst_equals(c, row, lit, lit_len);
+  const int32_t* offs = (const int32_t*)c.fsst_offsets;
+  uint32_t idx = row + c.col_offset;
+  int32_t beg = offs[idx], end = offs[idx + 1u];
+  if ((uint32_t)(end - beg) != lit_len) return false;
+  const char* s = ((const char*)c.raw_ptr) + beg;
+  for (uint32_t i = 0u; i < lit_len; ++i) {
+    if (s[i] != lit[i]) return false;
+  }
+  return true;
+}
+
+__device__ __forceinline__ bool ws_str_contains(const WsColSource& c, uint32_t row,
+                                                 const char* lit, uint32_t lit_len) {
+  if (c.kind == 9u) return ws_fsst_contains(c, row, lit, lit_len);
+  if (lit_len == 0u) return true;
+  const int32_t* offs = (const int32_t*)c.fsst_offsets;
+  uint32_t idx = row + c.col_offset;
+  int32_t beg = offs[idx], end = offs[idx + 1u];
+  uint32_t slen = (uint32_t)(end - beg);
+  if (slen < lit_len) return false;
+  const char* s = ((const char*)c.raw_ptr) + beg;
+  uint32_t limit = slen - lit_len;
+  char first = lit[0];
+  for (uint32_t i = 0u; i <= limit; ++i) {
+    if (s[i] == first) {
+      bool ok = true;
+      for (uint32_t j = 1u; j < lit_len; ++j) {
+        if (s[i + j] != lit[j]) { ok = false; break; }
+      }
+      if (ok) return true;
+    }
+  }
+  return false;
+}
+
 // Broadcast Probe Helpers (L2 Direct LUT + 1:N Chained Hash)
 __device__ __forceinline__ uint64_t ws_hash64(uint64_t k) {
   k ^= k >> 33; k *= 0xff51afd7ed558ccdULL;
@@ -877,6 +1018,61 @@ __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
   *a->overflow_flag = 1u;
   return -1;
 }
+
+// Exact Spark Murmur3_x86_32 (seed = 42) + nonNegativeMod for Fused Stage Hash-Partitioning!
+__device__ __forceinline__ uint32_t ws_rotl32(uint32_t x, int r) {
+  return (x << r) | (x >> (32 - r));
+}
+__device__ __forceinline__ uint32_t ws_murmur3_mix_k1(uint32_t k1) {
+  k1 *= 0xcc9e2d51u;
+  k1 = ws_rotl32(k1, 15);
+  k1 *= 0x1b873593u;
+  return k1;
+}
+__device__ __forceinline__ uint32_t ws_murmur3_mix_h1(uint32_t h1, uint32_t k1) {
+  h1 ^= k1;
+  h1 = ws_rotl32(h1, 13);
+  h1 = h1 * 5u + 0xe6546b64u;
+  return h1;
+}
+__device__ __forceinline__ uint32_t ws_murmur3_fmix(uint32_t h1, uint32_t len) {
+  h1 ^= len;
+  h1 ^= h1 >> 16;
+  h1 *= 0x85ebca6bu;
+  h1 ^= h1 >> 13;
+  h1 *= 0xc2b2ae35u;
+  h1 ^= h1 >> 16;
+  return h1;
+}
+__device__ __forceinline__ uint32_t ws_spark_murmur3_i32(int32_t v, uint32_t seed) {
+  uint32_t k1 = ws_murmur3_mix_k1((uint32_t)v);
+  uint32_t h1 = ws_murmur3_mix_h1(seed, k1);
+  return ws_murmur3_fmix(h1, 4u);
+}
+__device__ __forceinline__ uint32_t ws_spark_murmur3_i64(int64_t v, uint32_t seed) {
+  uint32_t lo = (uint32_t)((uint64_t)v & 0xFFFFFFFFULL);
+  uint32_t hi = (uint32_t)((uint64_t)v >> 32);
+  uint32_t h1 = ws_murmur3_mix_h1(seed, ws_murmur3_mix_k1(lo));
+  h1 = ws_murmur3_mix_h1(h1, ws_murmur3_mix_k1(hi));
+  return ws_murmur3_fmix(h1, 8u);
+}
+__device__ __forceinline__ int32_t ws_spark_part_id(uint32_t hash_val, int32_t num_parts) {
+  int32_t r = ((int32_t)hash_val) % num_parts;
+  return (r < 0) ? (r + num_parts) : r;
+}
+
+struct __align__(8) WsPartScatterArgs {
+  WsColSource fact_cols[WS_MAX_FACT_COLS];
+  WsProbeTable dims[WS_MAX_DIMS];
+  WsColSource dim_cols[WS_MAX_DIM_COLS];
+  uint32_t num_rows;
+  uint32_t num_parts;
+  uint32_t num_out_cols;
+  uint32_t pad;
+  uint32_t* part_counts;       // [num_parts] atomic counts (pass 1) or running write cursors (pass 2)
+  void* out_data[WS_MAX_FACT_COLS];
+  uint32_t* out_masks[WS_MAX_FACT_COLS];
+};
 )CUDA";
   return kPreamble;
 }
@@ -1514,6 +1710,241 @@ std::unique_ptr<cudf::table> finish_hash_agg_task(hash_agg_task_state& state,
 }
 
 void destroy_hash_agg_task(hash_agg_task_state* state) { delete state; }
+
+// ---------------- Phase 3 (Pillar 4-Read): Zero-Unpack LSHF Frame -> Whole-Stage Agg ----------------
+
+namespace {
+
+constexpr uint32_t kWsLshfMagic = 0x4648534Cu;
+
+struct WsShufColMeta {
+  uint64_t payload_offset;
+  uint64_t payload_size;
+  uint64_t null_offset;
+  uint32_t null_size;
+  uint32_t null_count;
+  uint32_t extra;
+  uint8_t encoding;
+  uint8_t has_nulls;
+  int8_t scale;
+  uint8_t type_id;
+};
+static_assert(sizeof(WsShufColMeta) == 40);
+
+struct WsLshfHeader {
+  uint32_t magic;
+  uint32_t num_rows;
+  uint32_t num_cols;
+  uint32_t pad;
+};
+static_assert(sizeof(WsLshfHeader) == 16);
+
+constexpr uint64_t ws_align8(uint64_t v) { return (v + 7ULL) & ~7ULL; }
+
+struct alignas(8) WsPartScatterArgsHost {
+  col_source_desc fact_cols[kMaxStageFactCols];
+  device_probe_table dims[kMaxStageDims];
+  col_source_desc dim_cols[kMaxStageDimCols];
+  uint32_t num_rows;
+  uint32_t num_parts;
+  uint32_t num_out_cols;
+  uint32_t pad;
+  uint32_t* part_counts;
+  void* out_data[kMaxStageFactCols];
+  uint32_t* out_masks[kMaxStageFactCols];
+};
+
+}  // namespace
+
+bool try_add_lshf_frame_whole_stage_agg(
+  hash_agg_task_state& state,
+  uint8_t const* host_lshf_hdr,
+  size_t host_hdr_len,
+  uint8_t const* dev_lshf_base,
+  size_t dev_frame_len,
+  std::vector<int32_t> const& selected_cols,
+  std::vector<broadcast_probe_table const*> const& probe_tables,
+  std::vector<col_source_desc> const& dim_payload_sources,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  if (host_hdr_len < sizeof(WsLshfHeader)) { return false; }
+  WsLshfHeader hdr{};
+  std::memcpy(&hdr, host_lshf_hdr, sizeof(WsLshfHeader));
+  if (hdr.magic != kWsLshfMagic) { return false; }
+  if (hdr.num_rows == 0u) { return true; }
+  size_t const meta_bytes = sizeof(WsLshfHeader) + static_cast<size_t>(hdr.num_cols) * sizeof(WsShufColMeta);
+  if (host_hdr_len < meta_bytes) { return false; }
+
+  std::vector<WsShufColMeta> metas(hdr.num_cols);
+  std::memcpy(metas.data(), host_lshf_hdr + sizeof(WsLshfHeader), hdr.num_cols * sizeof(WsShufColMeta));
+
+  uint32_t const nblks = (hdr.num_rows + 255u) >> 8;
+  std::vector<col_source_desc> fact_srcs;
+  fact_srcs.reserve(selected_cols.size());
+
+  for (int32_t ci : selected_cols) {
+    if (ci < 0 || static_cast<uint32_t>(ci) >= hdr.num_cols) { return false; }
+    WsShufColMeta const& m = metas[static_cast<size_t>(ci)];
+    if (m.payload_offset + m.payload_size > dev_frame_len) { return false; }
+
+    auto const tid = static_cast<cudf::type_id>(m.type_id);
+    if (tid == cudf::type_id::STRING || tid == cudf::type_id::DICTIONARY32 ||
+        tid == cudf::type_id::DECIMAL128) {
+      return false;
+    }
+    uint8_t const ew = static_cast<uint8_t>(cudf::size_of(cudf::data_type{tid}));
+    uint32_t const* nmask =
+      (m.has_nulls != 0u && m.null_size > 0u)
+        ? reinterpret_cast<uint32_t const*>(dev_lshf_base + m.null_offset)
+        : nullptr;
+    uint8_t const* payload = dev_lshf_base + m.payload_offset;
+
+    if (m.encoding == 0u) {  // RAW_FIXED
+      col_source_desc cd{};
+      cd.kind       = static_cast<uint8_t>(source_kind::RAW);
+      cd.has_nulls  = (nmask != nullptr) ? 1u : 0u;
+      cd.null_mask  = nmask;
+      cd.elem_width = ew;
+      cd.raw_ptr    = payload;
+      cd.num_rows   = hdr.num_rows;
+      fact_srcs.push_back(cd);
+    } else if (m.encoding == 1u || m.encoding == 7u) {  // FOR_BITPACK or FLOAT_ALP
+      double inv_sc = 1.0;
+      uint8_t const* for_ptr = payload;
+      if (m.encoding == 7u) {
+        // FLOAT_ALP stores an 8-byte scale header (double inv_scale = 10^-f) in extra/scale
+        int32_t const f_exp = static_cast<int32_t>(m.extra);
+        inv_sc              = std::pow(10.0, -static_cast<double>(f_exp));
+      }
+      size_t const off_min  = 0u;
+      size_t const off_bw   = off_min + static_cast<size_t>(nblks) * sizeof(int64_t);
+      size_t const off_cwo  = static_cast<size_t>(ws_align8(off_bw + static_cast<size_t>(nblks)));
+      size_t const off_pack = static_cast<size_t>(ws_align8(off_cwo + static_cast<size_t>(nblks) * sizeof(uint32_t)));
+      fact_srcs.push_back(make_lshf_for256_source(
+        reinterpret_cast<int64_t const*>(for_ptr + off_min),
+        reinterpret_cast<uint8_t const*>(for_ptr + off_bw),
+        reinterpret_cast<uint32_t const*>(for_ptr + off_cwo),
+        reinterpret_cast<uint64_t const*>(for_ptr + off_pack),
+        nmask,
+        hdr.num_rows,
+        ew,
+        inv_sc));
+    } else {
+      return false;  // fallback to full LSHF decode for LZ4 / DICT_BITPACK / BIGRAM
+    }
+  }
+
+  add_batch_whole_stage_agg(state, fact_srcs, hdr.num_rows, probe_tables, dim_payload_sources, stream, mr);
+  return true;
+}
+
+// ---------------- Phase 4 (Pillar 4-Write): Fused Stage -> Murmur3 Partition Scatter ----------------
+
+stage_partition_result run_whole_stage_partition_scatter(
+  whole_stage_program& count_prog,
+  whole_stage_program& scatter_prog,
+  std::vector<col_source_desc> const& fact_sources,
+  uint32_t num_rows,
+  std::vector<broadcast_probe_table const*> const& probe_tables,
+  std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<cudf::data_type> const& out_dtypes,
+  int32_t num_partitions,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  CUDF_EXPECTS(num_partitions > 0, "num_partitions must be > 0");
+  CUDF_EXPECTS(out_dtypes.size() <= kMaxStageFactCols, "too many output cols in stage partition");
+
+  stage_partition_result res{};
+  res.splits.assign(static_cast<size_t>(num_partitions), 0);
+
+  if (num_rows == 0u) {
+    std::vector<std::unique_ptr<cudf::column>> empty_cols;
+    empty_cols.reserve(out_dtypes.size());
+    for (auto const& dt : out_dtypes) { empty_cols.push_back(cudf::make_empty_column(dt)); }
+    res.partitioned_table = std::make_unique<cudf::table>(std::move(empty_cols));
+    return res;
+  }
+
+  rmm::device_uvector<uint32_t> d_counts(static_cast<size_t>(num_partitions), stream, mr);
+  CUDF_CUDA_TRY(cudaMemsetAsync(
+    d_counts.data(), 0, static_cast<size_t>(num_partitions) * sizeof(uint32_t), stream.get()));
+
+  WsPartScatterArgsHost args{};
+  for (size_t i = 0; i < fact_sources.size(); ++i) { args.fact_cols[i] = fact_sources[i]; }
+  for (size_t i = 0; i < probe_tables.size(); ++i) { args.dims[i] = probe_tables[i]->dev; }
+  for (size_t i = 0; i < dim_payload_sources.size(); ++i) { args.dim_cols[i] = dim_payload_sources[i]; }
+  args.num_rows     = num_rows;
+  args.num_parts    = static_cast<uint32_t>(num_partitions);
+  args.num_out_cols = static_cast<uint32_t>(out_dtypes.size());
+  args.part_counts  = d_counts.data();
+
+  rmm::device_buffer d_args(sizeof(WsPartScatterArgsHost), stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    d_args.data(), &args, sizeof(WsPartScatterArgsHost), cudaMemcpyHostToDevice, stream.get()));
+
+  uint32_t const grid = std::min<uint32_t>((num_rows + 255u) / 256u, 2048u);
+  void* arg_ptr       = d_args.data();
+  void* kparams[]     = {&arg_ptr};
+
+  // Pass 1: Fused Filter + Probe + Murmur3 partition count (ZERO intermediate HBM!)
+  CUresult cr1 = WholeStageDriverApi::get().launch(
+    count_prog.func, grid, 1, 1, 256, 1, 1, 0, static_cast<CUstream>(stream.get()), kparams, nullptr);
+  CUDF_EXPECTS(cr1 == CUDA_SUCCESS, "cuLaunchKernel failed in whole_stage partition count");
+
+  std::vector<uint32_t> h_counts(static_cast<size_t>(num_partitions), 0u);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    h_counts.data(), d_counts.data(), h_counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+
+  std::vector<uint32_t> h_offsets(static_cast<size_t>(num_partitions), 0u);
+  uint32_t total_out = 0u;
+  for (int32_t p = 0; p < num_partitions; ++p) {
+    h_offsets[static_cast<size_t>(p)] = total_out;
+    total_out += h_counts[static_cast<size_t>(p)];
+    res.splits[static_cast<size_t>(p)] = static_cast<int32_t>(total_out);
+  }
+
+  std::vector<std::unique_ptr<cudf::column>> out_cols;
+  out_cols.reserve(out_dtypes.size());
+  if (total_out == 0u) {
+    for (auto const& dt : out_dtypes) { out_cols.push_back(cudf::make_empty_column(dt)); }
+    res.partitioned_table = std::make_unique<cudf::table>(std::move(out_cols));
+    return res;
+  }
+
+  for (size_t c = 0; c < out_dtypes.size(); ++c) {
+    auto nmask = cudf::create_null_mask(
+      static_cast<cudf::size_type>(total_out), cudf::mask_state::ALL_NULL, stream, mr);
+    auto col = cudf::make_fixed_width_column(
+      out_dtypes[c], static_cast<cudf::size_type>(total_out), std::move(nmask), 0, stream, mr);
+    args.out_data[c]  = col->mutable_view().head();
+    args.out_masks[c] = reinterpret_cast<uint32_t*>(col->mutable_view().null_mask());
+    out_cols.push_back(std::move(col));
+  }
+
+  // Load starting per-partition write cursors into d_counts and launch Pass 2 Fused Scatter!
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    d_counts.data(), h_offsets.data(), h_offsets.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream.get()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    d_args.data(), &args, sizeof(WsPartScatterArgsHost), cudaMemcpyHostToDevice, stream.get()));
+
+  CUresult cr2 = WholeStageDriverApi::get().launch(
+    scatter_prog.func, grid, 1, 1, 256, 1, 1, 0, static_cast<CUstream>(stream.get()), kparams, nullptr);
+  CUDF_EXPECTS(cr2 == CUDA_SUCCESS, "cuLaunchKernel failed in whole_stage partition scatter");
+
+  for (auto& col : out_cols) {
+    auto const nc = cudf::null_count(
+      reinterpret_cast<cudf::bitmask_type const*>(col->view().null_mask()),
+      0,
+      static_cast<cudf::size_type>(total_out),
+      stream);
+    col->set_null_count(nc);
+  }
+  res.partitioned_table = std::make_unique<cudf::table>(std::move(out_cols));
+  return res;
+}
 
 }  // namespace whole_stage
 }  // namespace cudf

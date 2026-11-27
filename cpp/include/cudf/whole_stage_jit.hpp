@@ -223,16 +223,45 @@ std::unique_ptr<cudf::table> finish_hash_agg_task(
 void destroy_hash_agg_task(hash_agg_task_state* state);
 
 /**
- * Step 3 (Pillar 4-Write): Fused Stage -> Spark Murmur3 HashPartition + LSHF Mini-Block FOR256 Pack.
- * Evaluates filter/project/probe in registers into compacted surviving output columns partitioned
- * directly into per-partition LSHF buffers (eliminating intermediate HBM table materialization).
+ * Phase 3 (Pillar 4-Read): Zero-unpack LSHF Shuffle Frame -> Whole-Stage Hash-Agg Source.
+ * Parses an LSHF frame's host header + GPU-resident payload directly into col_source_desc
+ * (LSHF_FOR256 / FLOAT_ALP / RAW_FIXED) and runs the Whole-Stage kernel in registers without
+ * unpacking the shuffle table into HBM. Returns false if any column uses a codec requiring
+ * full decode fallback (e.g. STRING_BIGRAM / NVCOMP_LZ4 / DICT_BITPACK).
  */
-struct fused_shuffle_pack_result {
-  std::vector<std::unique_ptr<cudf::table>> partition_tables;  // fallback/debug
-  std::vector<uint8_t> packed_blob;
-  std::vector<uint64_t> part_offsets;
-  std::vector<uint32_t> part_row_counts;
+bool try_add_lshf_frame_whole_stage_agg(
+  hash_agg_task_state& state,
+  uint8_t const* host_lshf_hdr,
+  size_t host_hdr_len,
+  uint8_t const* dev_lshf_base,
+  size_t dev_frame_len,
+  std::vector<int32_t> const& selected_cols,
+  std::vector<broadcast_probe_table const*> const& probe_tables,
+  std::vector<col_source_desc> const& dim_payload_sources,
+  cuda::stream_ref stream           = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
+/**
+ * Phase 4 (Pillar 4-Write): Fused Stage (Filter + 0..6 BroadcastProbe + Project) -> Spark Murmur3
+ * HashPartition Scatter directly into partition-ordered output columns + partition splits,
+ * eliminating intermediate Filter/Project/HashPartition HBM materialization before LSHF pack!
+ */
+struct stage_partition_result {
+  std::unique_ptr<cudf::table> partitioned_table;
+  std::vector<int32_t> splits;  // exclusive upper bounds [end_p0, ..., end_p{P-1}], size = num_parts
 };
+
+stage_partition_result run_whole_stage_partition_scatter(
+  whole_stage_program& count_prog,
+  whole_stage_program& scatter_prog,
+  std::vector<col_source_desc> const& fact_sources,
+  uint32_t num_rows,
+  std::vector<broadcast_probe_table const*> const& probe_tables,
+  std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<cudf::data_type> const& out_dtypes,
+  int32_t num_partitions,
+  cuda::stream_ref stream           = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 }  // namespace whole_stage
 }  // namespace cudf
