@@ -38,6 +38,15 @@ constexpr uint32_t kMaxStageDims        = 6u;
 constexpr uint32_t kMaxStageDimCols     = 24u;
 constexpr uint32_t kMaxStageGroupKeys   = 12u;  // up to 12 x 64-bit group keys (covers Q67 9-key ROLLUP!)
 constexpr uint32_t kMaxStageAggs        = 32u;
+constexpr uint32_t kMaxStageConsts      = 64u;  // parameterized literal pool (eliminates per-constant NVRTC recompiles!)
+
+// On-demand preamble feature bitmask (prunes unused helper blocks from NVRTC parse!)
+constexpr uint32_t kWsPreambleFor256    = 1u << 0;
+constexpr uint32_t kWsPreambleVortexBp  = 1u << 1;
+constexpr uint32_t kWsPreambleFsst      = 1u << 2;
+constexpr uint32_t kWsPreambleSmem      = 1u << 3;
+constexpr uint32_t kWsPreambleMurmur3   = 1u << 4;
+constexpr uint32_t kWsPreambleAll       = 0x1Fu;
 
 /**
  * Pluggable device-side column source kinds for Whole-Stage LTO/NVRTC kernels.
@@ -174,7 +183,24 @@ struct whole_stage_program;
 std::string const& whole_stage_device_preamble();
 
 whole_stage_program* compile_whole_stage_program(std::string const& body_cuda_src,
-                                                 std::string const& kernel_name);
+                                                 std::string const& kernel_name,
+                                                 uint32_t preamble_flags = kWsPreambleAll);
+
+/**
+ * Pure-CPU NVRTC compilation to arch-independent PTX (default compute_75) — requires ZERO GPU
+ * and ZERO CUDA driver! Safe to invoke once on a CPU-only Spark Driver and ship tiny PTX bytes
+ * to all Executors so Executors only call cuModuleLoadData (< 5 ms) instead of running NVRTC!
+ */
+std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src,
+                                                std::string const& kernel_name,
+                                                uint32_t preamble_flags = kWsPreambleAll,
+                                                std::string const& compute_arch = "compute_75");
+
+/**
+ * Load a precompiled PTX module on an Executor GPU (cached in-process by kernel_name + ptx).
+ */
+whole_stage_program* load_whole_stage_program_from_ptx(std::string const& ptx,
+                                                       std::string const& kernel_name);
 
 void destroy_whole_stage_program(whole_stage_program* prog);
 
@@ -203,6 +229,7 @@ hash_agg_task_state* open_hash_agg_task(
   std::vector<cudf::data_type> const& key_dtypes,
   std::vector<agg_kind> const& agg_kinds,
   uint32_t initial_capacity         = 65536u,
+  std::vector<uint64_t> const& const_bits = {},
   cuda::stream_ref stream      = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
@@ -217,6 +244,7 @@ void add_batch_whole_stage_agg(
   uint32_t num_rows,
   std::vector<broadcast_probe_table const*> const& probe_tables,
   std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<uint64_t> const& const_bits = {},
   cuda::stream_ref stream      = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
@@ -247,6 +275,7 @@ bool try_add_lshf_frame_whole_stage_agg(
   std::vector<int32_t> const& selected_cols,
   std::vector<broadcast_probe_table const*> const& probe_tables,
   std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<uint64_t> const& const_bits = {},
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
@@ -269,6 +298,7 @@ stage_partition_result run_whole_stage_partition_scatter(
   std::vector<col_source_desc> const& dim_payload_sources,
   std::vector<cudf::data_type> const& out_dtypes,
   int32_t num_partitions,
+  std::vector<uint64_t> const& const_bits = {},
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
@@ -284,6 +314,7 @@ std::unique_ptr<cudf::table> run_whole_stage_materialize(
   std::vector<broadcast_probe_table const*> const& probe_tables,
   std::vector<col_source_desc> const& dim_payload_sources,
   std::vector<cudf::data_type> const& out_dtypes,
+  std::vector<uint64_t> const& const_bits = {},
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 

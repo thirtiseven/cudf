@@ -242,6 +242,7 @@ struct alignas(8) WsStageArgs {
   uint32_t* ht_used_cnt;  // scalar count of claimed groups
   uint32_t* overflow_flag;
   uint32_t* row_progress; // [num_rows] count of already-emitted 1:N matches (0xFFFFFFFFu = row done)
+  uint64_t const_bits[kMaxStageConsts];  // parameterized literal pool (int64 / bit-cast double)
 };
 
 __global__ void ws_init_hash_agg_kernel(uint32_t capacity,
@@ -516,6 +517,7 @@ typedef unsigned long long uint64_t;
 #define WS_MAX_DIMS 6
 #define WS_MAX_DIM_COLS 24
 #define WS_MAX_GROUP_KEYS 12
+#define WS_MAX_CONSTS 64
 
 struct __align__(8) WsColSource {
   uint8_t kind;
@@ -574,7 +576,21 @@ struct __align__(8) WsStageArgs {
   uint32_t* ht_used_cnt;
   uint32_t* overflow_flag;
   uint32_t* row_progress;
+  uint64_t const_bits[WS_MAX_CONSTS];
 };
+
+__device__ __forceinline__ int64_t ws_const_i64(const uint64_t* cp, uint32_t idx) {
+  return (int64_t)cp[idx];
+}
+__device__ __forceinline__ int32_t ws_const_i32(const uint64_t* cp, uint32_t idx) {
+  return (int32_t)(int64_t)cp[idx];
+}
+__device__ __forceinline__ double ws_const_f64(const uint64_t* cp, uint32_t idx) {
+  return __longlong_as_double((long long)cp[idx]);
+}
+__device__ __forceinline__ float ws_const_f32(const uint64_t* cp, uint32_t idx) {
+  return (float)__longlong_as_double((long long)cp[idx]);
+}
 
 __device__ __forceinline__ bool ws_valid(const WsColSource& c, uint32_t row) {
   if (c.kind == 10u) return c.has_nulls == 0u;  // CONSTANT scalar source: has_nulls=1 => SQL NULL
@@ -583,6 +599,7 @@ __device__ __forceinline__ bool ws_valid(const WsColSource& c, uint32_t row) {
   return ((c.null_mask[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
 }
 
+#ifdef WS_ENABLE_FOR256
 __device__ __forceinline__ uint32_t ws_ld_u32_u(const uint8_t* p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -605,7 +622,11 @@ __device__ __forceinline__ int64_t ws_unpack_for256(const WsColSource& c, uint32
   uint64_t mask = (bw == 64u) ? ~0ULL : ((1ULL << bw) - 1ULL);
   return base + (int64_t)(v & mask);
 }
+#else
+__device__ __forceinline__ int64_t ws_unpack_for256(const WsColSource&, uint32_t) { return 0LL; }
+#endif
 
+#ifdef WS_ENABLE_VORTEX_BP
 // Exact FastLanes 1024-element random-access register unpacker (zero shared mem, zero HBM write!)
 // Matches Vortex fastlanes_common.cuh: INDEX(r, lane) = FL_ORDER[r/8]*16 + (r%8)*128 + lane.
 __device__ __forceinline__ int64_t ws_unpack_vortex_bp(const WsColSource& c, uint32_t row) {
@@ -652,7 +673,6 @@ __device__ __forceinline__ int64_t ws_unpack_vortex_bp(const WsColSource& c, uin
     uint32_t mask = (bw == 16u) ? 0xFFFFu : ((1u << bw) - 1u);
     return (int64_t)(int16_t)((v & mask) + (uint32_t)c.for_ref_val);
   }
-  // w == 1 (uint8_t, 128 lanes x 8 rows)
   uint32_t fl_row = pos >> 7;
   uint32_t lane = pos & 127u;
   uint32_t bp = fl_row * bw;
@@ -664,6 +684,9 @@ __device__ __forceinline__ int64_t ws_unpack_vortex_bp(const WsColSource& c, uin
   uint32_t mask = (bw == 8u) ? 0xFFu : ((1u << bw) - 1u);
   return (int64_t)(int8_t)((v & mask) + (uint32_t)c.for_ref_val);
 }
+#else
+__device__ __forceinline__ int64_t ws_unpack_vortex_bp(const WsColSource&, uint32_t) { return 0LL; }
+#endif
 
 __device__ __forceinline__ int64_t ws_load_i64(const WsColSource& c, uint32_t row) {
   if (c.kind == 10u) return c.for_ref_val;
@@ -709,6 +732,7 @@ __device__ __forceinline__ float ws_load_f32(const WsColSource& c, uint32_t row)
   return ((const float*)c.raw_ptr)[row + c.col_offset];
 }
 
+#ifdef WS_ENABLE_FSST
 // Generic FSST Decode-to-Register ByteStream (early-exit prefix/eq + compressed eq + streaming contains)
 __device__ __forceinline__ uint64_t ws_fsst_off(const WsColSource& c, uint32_t idx) {
   if (c.elem_width == 1u) return (uint64_t)((const uint8_t*)c.fsst_offsets)[idx];
@@ -895,6 +919,7 @@ __device__ __forceinline__ bool ws_str_contains(const WsColSource& c, uint32_t r
   }
   return false;
 }
+#endif
 
 // Broadcast Probe Helpers (L2 Direct LUT + 1:N Chained Hash)
 __device__ __forceinline__ uint64_t ws_hash64(uint64_t k) {
@@ -969,14 +994,10 @@ __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
     const WsStageArgs* a, const uint64_t* keys, uint16_t nbits) {
   uint32_t nk = a->num_group_keys;
   if (nk == 0u) {
-    if (a->ht_state[0] != 2u) {
-      if (atomicCAS(&a->ht_state[0], 0u, 1u) == 0u) {
-        a->ht_null_bits[0] = 0u;
-        __threadfence();
-        a->ht_state[0] = 2u;
-      } else {
-        while (*(volatile uint32_t*)&a->ht_state[0] != 2u) {}
-      }
+    if (atomicAdd(&a->ht_state[0], 0u) != 2u) {
+      a->ht_null_bits[0] = 0u;
+      __threadfence();
+      atomicExch(&a->ht_state[0], 2u);
     }
     return 0;
   }
@@ -991,7 +1012,7 @@ __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
   if (max_probes > 2048u) max_probes = 2048u;
 
   while (probes < max_probes) {
-    uint32_t st = *(volatile uint32_t*)&a->ht_state[slot];
+    uint32_t st = atomicAdd(&a->ht_state[slot], 0u);
     if (st == 2u) {
       uint64_t* sk = &a->ht_keys[(size_t)slot * nk];
       bool match = (a->ht_null_bits[slot] == nbits);
@@ -1004,7 +1025,7 @@ __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
       continue;
     }
     if (st == 0u) {
-      if (*(volatile uint32_t*)a->ht_used_cnt >= a->ht_max_load) {
+      if (atomicAdd(a->ht_used_cnt, 0u) >= a->ht_max_load) {
         *a->overflow_flag = 1u;
         return -1;
       }
@@ -1014,16 +1035,17 @@ __device__ __forceinline__ int32_t ws_hash_agg_upsert_n(
         a->ht_null_bits[slot] = nbits;
         atomicAdd(a->ht_used_cnt, 1u);
         __threadfence();
-        a->ht_state[slot] = 2u;
+        atomicExch(&a->ht_state[slot], 2u);
         return (int32_t)slot;
       }
-      continue;
     }
+    __nanosleep(32);
   }
   *a->overflow_flag = 1u;
   return -1;
 }
 
+#ifdef WS_ENABLE_SMEM
 // High-Card Agg Step 2: Lock-Free 256-Slot Block Shared-Mem Hot-Key Pre-Agg Cache (~6 KiB SRAM/block)!
 // Absorbs skewed & ROLLUP top-level NULL key contention into 15 TB/s SMEM with zero deadlock!
 struct WsSmemHotCacheI64 {
@@ -1111,7 +1133,9 @@ __device__ __forceinline__ void ws_smem_flush_f64(
     }
   }
 }
+#endif
 
+#ifdef WS_ENABLE_MURMUR3
 // Exact Spark Murmur3_x86_32 (seed = 42) + nonNegativeMod for Fused Stage Hash-Partitioning!
 __device__ __forceinline__ uint32_t ws_rotl32(uint32_t x, int r) {
   return (x << r) | (x >> (32 - r));
@@ -1153,6 +1177,7 @@ __device__ __forceinline__ int32_t ws_spark_part_id(uint32_t hash_val, int32_t n
   int32_t r = ((int32_t)hash_val) % num_parts;
   return (r < 0) ? (r + num_parts) : r;
 }
+#endif
 
 // Warp-aggregated atomic helpers for peak coalesced MaterializeSink bandwidth (32x fewer atomics!)
 __device__ __forceinline__ uint32_t ws_warp_alloc_slot(uint32_t* counter) {
@@ -1188,6 +1213,7 @@ struct __align__(8) WsPartScatterArgs {
   uint32_t* part_counts;       // [num_parts] atomic counts (pass 1) or running write cursors (pass 2)
   void* out_data[WS_MAX_FACT_COLS];
   uint32_t* out_masks[WS_MAX_FACT_COLS];
+  uint64_t const_bits[WS_MAX_CONSTS];
 };
 )CUDA";
   return kPreamble;
@@ -1434,33 +1460,42 @@ struct whole_stage_program {
   bool cached{false};
 };
 
-whole_stage_program* compile_whole_stage_program(std::string const& body_cuda_src,
-                                                 std::string const& kernel_name)
+std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src,
+                                                std::string const& kernel_name,
+                                                uint32_t preamble_flags,
+                                                std::string const& compute_arch)
 {
-  static std::mutex cache_mtx;
-  static std::unordered_map<std::string, whole_stage_program*> prog_cache;
+  static std::mutex ptx_mtx;
+  static std::unordered_map<std::string, std::string> ptx_cache;
 
-  std::string const cache_key = kernel_name + "\n" + body_cuda_src;
+  std::string const key =
+    compute_arch + ":" + std::to_string(preamble_flags) + ":" + kernel_name + "\n" + body_cuda_src;
   {
-    std::lock_guard<std::mutex> lk(cache_mtx);
-    auto it = prog_cache.find(cache_key);
-    if (it != prog_cache.end()) { return it->second; }
+    std::lock_guard<std::mutex> lk(ptx_mtx);
+    auto it = ptx_cache.find(key);
+    if (it != ptx_cache.end()) { return it->second; }
   }
 
   std::string const full_src = whole_stage_device_preamble() + "\n" + body_cuda_src;
+  std::string const arch_opt = "--gpu-architecture=" + compute_arch;
 
-  int dev = 0, major = 8, minor = 0;
-  CUDF_CUDA_TRY(cudaGetDevice(&dev));
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  std::string const arch_opt = "--gpu-architecture=compute_" + std::to_string(major * 10 + minor);
+  std::vector<char const*> opts;
+  opts.reserve(10);
+  opts.push_back(arch_opt.c_str());
+  opts.push_back("--std=c++17");
+  opts.push_back("--use_fast_math");
+  opts.push_back("--device-int128");
+  if ((preamble_flags & kWsPreambleFor256) != 0u) opts.push_back("-DWS_ENABLE_FOR256");
+  if ((preamble_flags & kWsPreambleVortexBp) != 0u) opts.push_back("-DWS_ENABLE_VORTEX_BP");
+  if ((preamble_flags & kWsPreambleFsst) != 0u) opts.push_back("-DWS_ENABLE_FSST");
+  if ((preamble_flags & kWsPreambleSmem) != 0u) opts.push_back("-DWS_ENABLE_SMEM");
+  if ((preamble_flags & kWsPreambleMurmur3) != 0u) opts.push_back("-DWS_ENABLE_MURMUR3");
 
   nvrtcProgram nprog{};
   CUDF_EXPECTS(nvrtcCreateProgram(&nprog, full_src.c_str(), "whole_stage_jit.cu", 0, nullptr, nullptr) ==
                  NVRTC_SUCCESS,
-               "nvrtcCreateProgram failed in compile_whole_stage_program");
-  char const* opts[] = {arch_opt.c_str(), "--std=c++17", "--use_fast_math", "--device-int128"};
-  nvrtcResult cr     = nvrtcCompileProgram(nprog, 4, opts);
+               "nvrtcCreateProgram failed in compile_whole_stage_to_ptx_cpu_only");
+  nvrtcResult cr = nvrtcCompileProgram(nprog, static_cast<int>(opts.size()), opts.data());
   if (cr != NVRTC_SUCCESS) {
     size_t log_sz = 0;
     nvrtcGetProgramLogSize(nprog, &log_sz);
@@ -1475,21 +1510,68 @@ whole_stage_program* compile_whole_stage_program(std::string const& body_cuda_sr
   nvrtcGetPTX(nprog, ptx.data());
   nvrtcDestroyProgram(&nprog);
 
-  auto* wp   = new whole_stage_program();
-  wp->cached = true;
+  std::lock_guard<std::mutex> lk(ptx_mtx);
+  auto [it, _] = ptx_cache.emplace(key, std::move(ptx));
+  return it->second;
+}
+
+whole_stage_program* load_whole_stage_program_from_ptx(std::string const& ptx,
+                                                       std::string const& kernel_name)
+{
+  static std::mutex load_mtx;
+  static std::unordered_map<std::string, whole_stage_program*> loaded_cache;
+
+  std::string const key = kernel_name + "\n" + ptx;
+  {
+    std::lock_guard<std::mutex> lk(load_mtx);
+    auto it = loaded_cache.find(key);
+    if (it != loaded_cache.end()) { return it->second; }
+  }
+
+  auto* wp        = new whole_stage_program();
+  wp->cached      = true;
   auto const& api = WholeStageDriverApi::get();
   CUDF_EXPECTS(api.mod_load(&wp->mod, ptx.data()) == CUDA_SUCCESS, "cuModuleLoadData failed");
   CUDF_EXPECTS(api.mod_func(&wp->func, wp->mod, kernel_name.c_str()) == CUDA_SUCCESS,
                "cuModuleGetFunction failed for " + kernel_name);
 
-  std::lock_guard<std::mutex> lk(cache_mtx);
-  auto [it, inserted] = prog_cache.emplace(cache_key, wp);
+  std::lock_guard<std::mutex> lk(load_mtx);
+  auto [it, inserted] = loaded_cache.emplace(key, wp);
   if (!inserted) {
     api.mod_unload(wp->mod);
     delete wp;
     return it->second;
   }
   return wp;
+}
+
+whole_stage_program* compile_whole_stage_program(std::string const& body_cuda_src,
+                                                 std::string const& kernel_name,
+                                                 uint32_t preamble_flags)
+{
+  static std::mutex cache_mtx;
+  static std::unordered_map<std::string, whole_stage_program*> prog_cache;
+
+  std::string const cache_key = std::to_string(preamble_flags) + ":" + kernel_name + "\n" + body_cuda_src;
+  {
+    std::lock_guard<std::mutex> lk(cache_mtx);
+    auto it = prog_cache.find(cache_key);
+    if (it != prog_cache.end()) { return it->second; }
+  }
+
+  int dev = 0, major = 8, minor = 0;
+  CUDF_CUDA_TRY(cudaGetDevice(&dev));
+  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  std::string const arch = "compute_" + std::to_string(major * 10 + minor);
+
+  std::string const ptx =
+    compile_whole_stage_to_ptx_cpu_only(body_cuda_src, kernel_name, preamble_flags, arch);
+  auto* wp = load_whole_stage_program_from_ptx(ptx, kernel_name);
+
+  std::lock_guard<std::mutex> lk(cache_mtx);
+  auto [it, _] = prog_cache.emplace(cache_key, wp);
+  return it->second;
 }
 
 void destroy_whole_stage_program(whole_stage_program* prog)
@@ -1541,6 +1623,7 @@ struct hash_agg_task_state {
   whole_stage_program* prog{nullptr};
   std::vector<cudf::data_type> key_dtypes;
   std::vector<agg_kind> agg_kinds;
+  std::vector<uint64_t> const_bits;
   uint32_t capacity{65536u};
   uint32_t max_load{42598u};
   bool any_rows{false};
@@ -1561,11 +1644,13 @@ struct hash_agg_task_state {
                       std::vector<cudf::data_type> const& kd,
                       std::vector<agg_kind> const& ak,
                       uint32_t init_cap,
+                      std::vector<uint64_t> const& cb,
                       cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr)
     : prog(&p),
       key_dtypes(kd),
       agg_kinds(ak),
+      const_bits(cb),
       d_agg_kinds(ak.size(), stream, mr),
       ht_state(0, stream, mr),
       ht_keys(0, stream, mr),
@@ -1734,10 +1819,12 @@ hash_agg_task_state* open_hash_agg_task(whole_stage_program& prog,
                                         std::vector<cudf::data_type> const& key_dtypes,
                                         std::vector<agg_kind> const& agg_kinds,
                                         uint32_t initial_capacity,
+                                        std::vector<uint64_t> const& const_bits,
                                         cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr)
 {
-  return new hash_agg_task_state(prog, key_dtypes, agg_kinds, initial_capacity, stream, mr);
+  CUDF_EXPECTS(const_bits.size() <= kMaxStageConsts, "too many const_bits in open_hash_agg_task");
+  return new hash_agg_task_state(prog, key_dtypes, agg_kinds, initial_capacity, const_bits, stream, mr);
 }
 
 void add_batch_whole_stage_agg(hash_agg_task_state& state,
@@ -1745,6 +1832,7 @@ void add_batch_whole_stage_agg(hash_agg_task_state& state,
                                uint32_t num_rows,
                                std::vector<broadcast_probe_table const*> const& probe_tables,
                                std::vector<col_source_desc> const& dim_payload_sources,
+                               std::vector<uint64_t> const& const_bits,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr)
 {
@@ -1752,6 +1840,8 @@ void add_batch_whole_stage_agg(hash_agg_task_state& state,
   CUDF_EXPECTS(fact_sources.size() <= kMaxStageFactCols, "too many fact cols in whole_stage");
   CUDF_EXPECTS(probe_tables.size() <= kMaxStageDims, "too many broadcast dims in whole_stage");
   CUDF_EXPECTS(dim_payload_sources.size() <= kMaxStageDimCols, "too many dim payload cols in whole_stage");
+  auto const& active_consts = const_bits.empty() ? state.const_bits : const_bits;
+  CUDF_EXPECTS(active_consts.size() <= kMaxStageConsts, "too many const_bits in whole_stage");
 
   rmm::device_uvector<uint32_t> d_row_progress(num_rows, stream, mr);
   CUDF_CUDA_TRY(cudaMemsetAsync(d_row_progress.data(), 0, static_cast<size_t>(num_rows) * sizeof(uint32_t), stream.get()));
@@ -1763,6 +1853,7 @@ void add_batch_whole_stage_agg(hash_agg_task_state& state,
     for (size_t i = 0; i < fact_sources.size(); ++i) { args.fact_cols[i] = fact_sources[i]; }
     for (size_t i = 0; i < probe_tables.size(); ++i) { args.dims[i] = probe_tables[i]->dev; }
     for (size_t i = 0; i < dim_payload_sources.size(); ++i) { args.dim_cols[i] = dim_payload_sources[i]; }
+    for (size_t i = 0; i < active_consts.size(); ++i) { args.const_bits[i] = active_consts[i]; }
     args.num_rows       = num_rows;
     args.num_fact_cols  = static_cast<uint32_t>(fact_sources.size());
     args.num_dims       = static_cast<uint32_t>(probe_tables.size());
@@ -1883,6 +1974,7 @@ struct alignas(8) WsPartScatterArgsHost {
   uint32_t* part_counts;
   void* out_data[kMaxStageFactCols];
   uint32_t* out_masks[kMaxStageFactCols];
+  uint64_t const_bits[kMaxStageConsts];
 };
 
 }  // namespace
@@ -1896,6 +1988,7 @@ bool try_add_lshf_frame_whole_stage_agg(
   std::vector<int32_t> const& selected_cols,
   std::vector<broadcast_probe_table const*> const& probe_tables,
   std::vector<col_source_desc> const& dim_payload_sources,
+  std::vector<uint64_t> const& const_bits,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
@@ -1966,7 +2059,7 @@ bool try_add_lshf_frame_whole_stage_agg(
     }
   }
 
-  add_batch_whole_stage_agg(state, fact_srcs, hdr.num_rows, probe_tables, dim_payload_sources, stream, mr);
+  add_batch_whole_stage_agg(state, fact_srcs, hdr.num_rows, probe_tables, dim_payload_sources, const_bits, stream, mr);
   return true;
 }
 
@@ -1981,11 +2074,13 @@ stage_partition_result run_whole_stage_partition_scatter(
   std::vector<col_source_desc> const& dim_payload_sources,
   std::vector<cudf::data_type> const& out_dtypes,
   int32_t num_partitions,
+  std::vector<uint64_t> const& const_bits,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(num_partitions > 0, "num_partitions must be > 0");
   CUDF_EXPECTS(out_dtypes.size() <= kMaxStageFactCols, "too many output cols in stage partition");
+  CUDF_EXPECTS(const_bits.size() <= kMaxStageConsts, "too many const_bits in stage partition");
 
   stage_partition_result res{};
   res.splits.assign(static_cast<size_t>(num_partitions), 0);
@@ -2006,6 +2101,7 @@ stage_partition_result run_whole_stage_partition_scatter(
   for (size_t i = 0; i < fact_sources.size(); ++i) { args.fact_cols[i] = fact_sources[i]; }
   for (size_t i = 0; i < probe_tables.size(); ++i) { args.dims[i] = probe_tables[i]->dev; }
   for (size_t i = 0; i < dim_payload_sources.size(); ++i) { args.dim_cols[i] = dim_payload_sources[i]; }
+  for (size_t i = 0; i < const_bits.size(); ++i) { args.const_bits[i] = const_bits[i]; }
   args.num_rows     = num_rows;
   args.num_parts    = static_cast<uint32_t>(num_partitions);
   args.num_out_cols = static_cast<uint32_t>(out_dtypes.size());
@@ -2085,13 +2181,14 @@ std::unique_ptr<cudf::table> run_whole_stage_materialize(
   std::vector<broadcast_probe_table const*> const& probe_tables,
   std::vector<col_source_desc> const& dim_payload_sources,
   std::vector<cudf::data_type> const& out_dtypes,
+  std::vector<uint64_t> const& const_bits,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   // Single-partition specialization of run_whole_stage_partition_scatter:
   // 2-pass count + compact scatter directly into output cudf::table (zero intermediate HBM!)
   auto res = run_whole_stage_partition_scatter(
-    count_prog, scatter_prog, fact_sources, num_rows, probe_tables, dim_payload_sources, out_dtypes, 1, stream, mr);
+    count_prog, scatter_prog, fact_sources, num_rows, probe_tables, dim_payload_sources, out_dtypes, 1, const_bits, stream, mr);
   return std::move(res.partitioned_table);
 }
 

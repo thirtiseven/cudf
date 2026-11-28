@@ -338,6 +338,9 @@ std::tuple<rtcx::library, rtcx::blob> compile_library(
 
   if (sm >= 100) { options.emplace_back("--device-float128"); }
 
+#ifdef CUDF_JIT_USE_LIBNVCXX
+  options.emplace_back("-DNVCXX_AS_STD");
+#endif
   options.emplace_back("-std=c++20");
   append_cccl_options(options);
   options.emplace_back("--device-as-default-execution-space");
@@ -406,6 +409,9 @@ std::vector<std::string> make_lto_compile_options(char const* name,
 
   if (LTO_ARCHITECTURE >= 100) { options.emplace_back("--device-float128"); }
 
+#ifdef CUDF_JIT_USE_LIBNVCXX
+  options.emplace_back("-DNVCXX_AS_STD");
+#endif
   options.emplace_back("-std=c++20");
   append_cccl_options(options);
   options.emplace_back("--device-as-default-execution-space");
