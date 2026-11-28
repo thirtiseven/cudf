@@ -1771,6 +1771,13 @@ static bool try_compile_via_ltoir_nvjitlink(std::string const& body_cuda_src,
 void warmup_whole_stage_lto_helpers(std::string const& compute_arch)
 {
   (void)get_or_build_helpers_ltoir(compute_arch);
+  // Also pre-initialize nvJitLink runtime once in background (eliminates ~600 ms Query-0 spike!)
+  std::string sm_arch = compute_arch;
+  if (sm_arch.rfind("compute_", 0) == 0) { sm_arch = "sm_" + sm_arch.substr(8); }
+  std::string const link_arch = "-arch=" + sm_arch;
+  char const* lopts[]         = {"-lto", "-ptx", link_arch.c_str()};
+  nvJitLinkHandle h{};
+  if (nvJitLinkCreate(&h, 3, lopts) == NVJITLINK_SUCCESS) { nvJitLinkDestroy(&h); }
 }
 
 std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src,
