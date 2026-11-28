@@ -70,13 +70,14 @@ enum class source_kind : uint8_t {
  * Aggregate accumulator kinds supported by native Whole-Stage GPU Hash-Agg Sink.
  */
 enum class agg_kind : uint8_t {
-  SUM_F64   = 0,
-  SUM_I64   = 1,  // Also used for DECIMAL32/DECIMAL64 unscaled int64 sums
-  COUNT_I64 = 2,
-  MIN_F64   = 3,
-  MAX_F64   = 4,
-  MIN_I64   = 5,
-  MAX_I64   = 6,
+  SUM_F64    = 0,
+  SUM_I64    = 1,  // Also used for DECIMAL32/DECIMAL64 unscaled int64 sums
+  COUNT_I64  = 2,
+  MIN_F64    = 3,
+  MAX_F64    = 4,
+  MIN_I64    = 5,
+  MAX_I64    = 6,
+  SUM_DEC128 = 7,  // Exact lock-free 128-bit atomic SUM (stores lo in ht_i64, hi in ht_f64 bits!)
 };
 
 /**

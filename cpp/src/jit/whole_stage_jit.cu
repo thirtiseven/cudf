@@ -262,6 +262,7 @@ __global__ void ws_init_hash_agg_kernel(uint32_t capacity,
       ht_cnt[off]        = 0ULL;
       if (k == 3u) ht_f64[off] = INFINITY;
       else if (k == 4u) ht_f64[off] = -INFINITY;
+      else if (k == 7u) reinterpret_cast<long long*>(ht_f64)[off] = 0LL;
       else ht_f64[off] = 0.0;
       if (k == 5u) ht_i64[off] = LLONG_MAX;
       else if (k == 6u) ht_i64[off] = LLONG_MIN;
@@ -368,6 +369,34 @@ __global__ void ws_extract_agg_i64_kernel(uint32_t const* occupied_slots,
       } else {
         atomicAdd(out_null_cnt, 1u);
       }
+    }
+  }
+}
+
+__global__ void ws_extract_agg_i128_kernel(uint32_t const* occupied_slots,
+                                           uint32_t n_occ,
+                                           long long const* ht_lo,
+                                           long long const* ht_hi,
+                                           unsigned long long const* ht_cnt,
+                                           uint32_t num_aggs,
+                                           uint32_t agg_idx,
+                                           __int128* out_data,
+                                           uint32_t* out_null_mask,
+                                           uint32_t* out_null_cnt)
+{
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_occ;
+       i += gridDim.x * blockDim.x) {
+    uint32_t const s   = occupied_slots[i];
+    uint32_t const off = s * num_aggs + agg_idx;
+    bool const valid   = ht_cnt[off] > 0ULL;
+    if (valid) {
+      unsigned __int128 lo = static_cast<unsigned long long>(ht_lo[off]);
+      unsigned __int128 hi = static_cast<unsigned long long>(ht_hi[off]);
+      out_data[i]          = static_cast<__int128>((hi << 64) | lo);
+      atomicOr(&out_null_mask[i >> 5], 1u << (i & 31u));
+    } else {
+      out_data[i] = 0;
+      atomicAdd(out_null_cnt, 1u);
     }
   }
 }
@@ -987,6 +1016,19 @@ __device__ __forceinline__ void ws_atomic_max_i64(long long* addr, long long val
     if ((long long)assumed >= val) break;
     old = atomicCAS(ull, assumed, (unsigned long long)val);
   } while (assumed != old);
+}
+
+// Lock-free 128-bit two's-complement atomic SUM (lo in ht_i64, signed hi in ht_f64 bits — zero CAS!)
+__device__ __forceinline__ void ws_atomic_add_i128(
+    const WsStageArgs* a, uint32_t off, int64_t v) {
+  unsigned long long u_lo = (unsigned long long)v;
+  long long s_hi = (v < 0LL) ? -1LL : 0LL;
+  unsigned long long old_lo = atomicAdd((unsigned long long*)&a->ht_i64[off], u_lo);
+  long long carry = ((old_lo + u_lo) < old_lo) ? 1LL : 0LL;
+  long long dh = s_hi + carry;
+  if (dh != 0LL) {
+    atomicAdd((unsigned long long*)&((long long*)a->ht_f64)[off], (unsigned long long)dh);
+  }
 }
 
 // Native GPU Open-Addressing Hash-Agg Upsert (up to 12 group keys; returns slot >= 0, or -1 on load overflow!)
@@ -1785,15 +1827,24 @@ struct hash_agg_task_state {
     }
 
     for (size_t ai = 0; ai < agg_kinds.size(); ++ai) {
-      auto const k = agg_kinds[ai];
-      bool const is_f64 = (k == agg_kind::SUM_F64 || k == agg_kind::MIN_F64 || k == agg_kind::MAX_F64);
-      auto nmask   = cudf::create_null_mask(static_cast<cudf::size_type>(n_occ), cudf::mask_state::ALL_NULL, stream, mr);
-      auto col     = cudf::make_numeric_column(
-        cudf::data_type{is_f64 ? cudf::type_id::FLOAT64 : cudf::type_id::INT64},
-        static_cast<cudf::size_type>(n_occ), std::move(nmask), 0, stream, mr);
+      auto const k       = agg_kinds[ai];
+      bool const is_f64  = (k == agg_kind::SUM_F64 || k == agg_kind::MIN_F64 || k == agg_kind::MAX_F64);
+      bool const is_d128 = (k == agg_kind::SUM_DEC128);
+      auto nmask = cudf::create_null_mask(static_cast<cudf::size_type>(n_occ), cudf::mask_state::ALL_NULL, stream, mr);
+      auto col   = is_d128
+        ? cudf::make_fixed_width_column(
+            cudf::data_type{cudf::type_id::DECIMAL128, 0}, static_cast<cudf::size_type>(n_occ), std::move(nmask), 0, stream, mr)
+        : cudf::make_numeric_column(
+            cudf::data_type{is_f64 ? cudf::type_id::FLOAT64 : cudf::type_id::INT64},
+            static_cast<cudf::size_type>(n_occ), std::move(nmask), 0, stream, mr);
       auto* mptr = reinterpret_cast<uint32_t*>(col->mutable_view().null_mask());
       CUDF_CUDA_TRY(cudaMemsetAsync(d_nc.data(), 0, sizeof(uint32_t), stream.get()));
-      if (is_f64) {
+      if (is_d128) {
+        ws_extract_agg_i128_kernel<<<eg, 256, 0, stream.get()>>>(
+          occ_slots.data(), n_occ, ht_i64.data(), reinterpret_cast<long long const*>(ht_f64.data()),
+          ht_cnt.data(), static_cast<uint32_t>(agg_kinds.size()), static_cast<uint32_t>(ai),
+          static_cast<__int128*>(col->mutable_view().head()), mptr, d_nc.data());
+      } else if (is_f64) {
         ws_extract_agg_f64_kernel<<<eg, 256, 0, stream.get()>>>(
           occ_slots.data(), n_occ, ht_f64.data(), ht_cnt.data(),
           static_cast<uint32_t>(agg_kinds.size()), static_cast<uint32_t>(ai),
