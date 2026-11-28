@@ -16,7 +16,7 @@ function(find_and_configure_rtcx VERSION)
     GLOBAL_TARGETS rtcx::rtcx
     CPM_ARGS
     GIT_REPOSITORY https://github.com/thirtiseven/librtcx.git
-    GIT_TAG 19085a9083af76594b6cada005ef8425f9d267e7
+    GIT_TAG f9333caefaba495250c4f4c13754c81d109cc649
     GIT_SHALLOW FALSE
     EXCLUDE_FROM_ALL ${CUDF_EXCLUDE_DEPS_FROM_ALL}
   )
