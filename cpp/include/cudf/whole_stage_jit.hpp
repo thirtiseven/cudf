@@ -198,6 +198,12 @@ std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src
                                                 std::string const& compute_arch = "compute_75");
 
 /**
+ * P4: Pre-compiles the StageIR device helper library into in-memory LTOIR bitcode
+ * (zero disk persistence!) so subsequent query compiles link via nvJitLink in ~10-20 ms!
+ */
+void warmup_whole_stage_lto_helpers(std::string const& compute_arch = "compute_75");
+
+/**
  * Load a precompiled PTX module on an Executor GPU (cached in-process by kernel_name + ptx).
  */
 whole_stage_program* load_whole_stage_program_from_ptx(std::string const& ptx,

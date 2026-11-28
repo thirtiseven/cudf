@@ -35,6 +35,7 @@
 #include <cuda/functional>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#include <nvJitLink.h>
 #include <nvrtc.h>
 #include <thrust/scan.h>
 
@@ -1502,6 +1503,276 @@ struct whole_stage_program {
   bool cached{false};
 };
 
+// P4: Compact declarations-only header (~90 lines vs 720 lines) for fast per-query LTOIR compile
+// linked against pre-compiled whole_stage_helpers.ltoir via nvJitLink (full cross-module LTO inline!).
+static std::string const& whole_stage_lto_decls()
+{
+  static std::string const kDecls = R"CUDA(
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+#define WS_MAX_FACT_COLS 24
+#define WS_MAX_DIMS 6
+#define WS_MAX_DIM_COLS 24
+#define WS_MAX_GROUP_KEYS 12
+#define WS_MAX_CONSTS 64
+
+struct __align__(8) WsColSource {
+  uint8_t kind; uint8_t has_nulls; uint8_t elem_width; uint8_t bit_width;
+  uint32_t col_offset;
+  const void* raw_ptr; const uint32_t* null_mask;
+  const int64_t* min_vals; const uint8_t* bit_widths; const uint32_t* blk_word_offs;
+  const uint64_t* packed_words; const int32_t* dict_remap;
+  int64_t for_ref_val; double inv_scale;
+  const uint64_t* fsst_symbols; const uint8_t* fsst_sym_lens;
+  const uint8_t* fsst_codes; const void* fsst_offsets;
+  uint32_t num_rows; uint32_t extra_flags;
+};
+struct __align__(8) WsProbeTable {
+  const int32_t* lut; int64_t lut_min; uint64_t lut_span;
+  const int64_t* ht_keys; const int32_t* ht_head; const int32_t* ht_next;
+  uint32_t ht_mask; uint8_t mode; uint8_t key_is_i64; uint8_t pad[2];
+};
+struct __align__(8) WsStageArgs {
+  WsColSource fact_cols[WS_MAX_FACT_COLS]; WsProbeTable dims[WS_MAX_DIMS];
+  WsColSource dim_cols[WS_MAX_DIM_COLS];
+  uint32_t num_rows; uint32_t num_fact_cols; uint32_t num_dims; uint32_t num_dim_cols;
+  uint32_t num_group_keys; uint32_t num_aggs; uint32_t ht_mask; uint32_t ht_max_load;
+  uint32_t* ht_state; uint64_t* ht_keys; uint16_t* ht_null_bits;
+  double* ht_f64; long long* ht_i64; unsigned long long* ht_cnt;
+  uint32_t* ht_used_cnt; uint32_t* overflow_flag; uint32_t* row_progress;
+  uint64_t const_bits[WS_MAX_CONSTS];
+};
+struct __align__(8) WsPartScatterArgs {
+  WsColSource fact_cols[WS_MAX_FACT_COLS]; WsProbeTable dims[WS_MAX_DIMS];
+  WsColSource dim_cols[WS_MAX_DIM_COLS];
+  uint32_t num_rows; uint32_t num_parts; uint32_t num_out_cols; uint32_t pad;
+  uint32_t* part_counts; void* out_data[WS_MAX_FACT_COLS];
+  uint32_t* out_masks[WS_MAX_FACT_COLS]; uint64_t const_bits[WS_MAX_CONSTS];
+};
+struct WsSmemHotCacheI64 { int32_t slot[256]; long long sum[256]; unsigned long long cnt[256]; };
+struct WsSmemHotCacheF64 { int32_t slot[256]; double sum[256]; unsigned long long cnt[256]; };
+
+__device__ __forceinline__ int64_t ws_const_i64(const uint64_t* cp, uint32_t idx) { return (int64_t)cp[idx]; }
+__device__ __forceinline__ int32_t ws_const_i32(const uint64_t* cp, uint32_t idx) { return (int32_t)(int64_t)cp[idx]; }
+__device__ __forceinline__ double ws_const_f64(const uint64_t* cp, uint32_t idx) { return __longlong_as_double((long long)cp[idx]); }
+__device__ __forceinline__ float ws_const_f32(const uint64_t* cp, uint32_t idx) { return (float)__longlong_as_double((long long)cp[idx]); }
+
+extern "C" {
+__device__ bool ws_lto_valid(const WsColSource& c, uint32_t row);
+__device__ int64_t ws_lto_load_i64(const WsColSource& c, uint32_t row);
+__device__ int32_t ws_lto_load_i32(const WsColSource& c, uint32_t row);
+__device__ double ws_lto_load_f64(const WsColSource& c, uint32_t row);
+__device__ float ws_lto_load_f32(const WsColSource& c, uint32_t row);
+__device__ bool ws_lto_str_starts_with(const WsColSource& c, uint32_t row, const char* lit, uint32_t lit_len);
+__device__ bool ws_lto_str_equals(const WsColSource& c, uint32_t row, const char* lit, uint32_t lit_len);
+__device__ bool ws_lto_str_contains(const WsColSource& c, uint32_t row, const char* lit, uint32_t lit_len);
+__device__ int32_t ws_lto_probe_first(const WsProbeTable& t, int64_t key);
+__device__ int32_t ws_lto_probe_next(const WsProbeTable& t, int32_t cur_row);
+__device__ void ws_lto_atomic_min_f64(double* addr, double val);
+__device__ void ws_lto_atomic_max_f64(double* addr, double val);
+__device__ void ws_lto_atomic_min_i64(long long* addr, long long val);
+__device__ void ws_lto_atomic_max_i64(long long* addr, long long val);
+__device__ void ws_lto_atomic_add_i128(const WsStageArgs* a, uint32_t off, int64_t v);
+__device__ int32_t ws_lto_hash_agg_upsert_n(const WsStageArgs* a, const uint64_t* keys, uint16_t nbits);
+__device__ void ws_lto_smem_init_i64(WsSmemHotCacheI64& sm);
+__device__ void ws_lto_smem_acc_i64(WsSmemHotCacheI64& sm, const WsStageArgs* a, int32_t gslot, uint32_t agg_idx, long long val, bool do_sum);
+__device__ void ws_lto_smem_flush_i64(WsSmemHotCacheI64& sm, const WsStageArgs* a, uint32_t agg_idx, bool do_sum);
+__device__ void ws_lto_smem_init_f64(WsSmemHotCacheF64& sm);
+__device__ void ws_lto_smem_acc_f64(WsSmemHotCacheF64& sm, const WsStageArgs* a, int32_t gslot, uint32_t agg_idx, double val);
+__device__ void ws_lto_smem_flush_f64(WsSmemHotCacheF64& sm, const WsStageArgs* a, uint32_t agg_idx);
+__device__ uint32_t ws_lto_spark_murmur3_i32(int32_t v, uint32_t seed);
+__device__ uint32_t ws_lto_spark_murmur3_i64(int64_t v, uint32_t seed);
+__device__ int32_t ws_lto_spark_part_id(uint32_t hash_val, int32_t num_parts);
+__device__ uint32_t ws_lto_warp_alloc_slot(uint32_t* counter);
+__device__ void ws_lto_warp_add_count(uint32_t* counter, uint32_t val);
+}
+)CUDA";
+  return kDecls;
+}
+
+static std::string build_helpers_lto_source()
+{
+  // Wrap all exported helper symbols in extern "C" wrappers calling the inline preamble implementations!
+  static std::string const kExports = R"CUDA(
+extern "C" {
+__device__ bool ws_lto_valid(const WsColSource& c, uint32_t row) { return ws_valid(c, row); }
+__device__ int64_t ws_lto_load_i64(const WsColSource& c, uint32_t row) { return ws_load_i64(c, row); }
+__device__ int32_t ws_lto_load_i32(const WsColSource& c, uint32_t row) { return ws_load_i32(c, row); }
+__device__ double ws_lto_load_f64(const WsColSource& c, uint32_t row) { return ws_load_f64(c, row); }
+__device__ float ws_lto_load_f32(const WsColSource& c, uint32_t row) { return ws_load_f32(c, row); }
+__device__ bool ws_lto_str_starts_with(const WsColSource& c, uint32_t row, const char* lit, uint32_t lit_len) { return ws_str_starts_with(c, row, lit, lit_len); }
+__device__ bool ws_lto_str_equals(const WsColSource& c, uint32_t row, const char* lit, uint32_t lit_len) { return ws_str_equals(c, row, lit, lit_len); }
+__device__ bool ws_lto_str_contains(const WsColSource& c, uint32_t row, const char* lit, uint32_t lit_len) { return ws_str_contains(c, row, lit, lit_len); }
+__device__ int32_t ws_lto_probe_first(const WsProbeTable& t, int64_t key) { return ws_probe_first(t, key); }
+__device__ int32_t ws_lto_probe_next(const WsProbeTable& t, int32_t cur_row) { return ws_probe_next(t, cur_row); }
+__device__ void ws_lto_atomic_min_f64(double* addr, double val) { ws_atomic_min_f64(addr, val); }
+__device__ void ws_lto_atomic_max_f64(double* addr, double val) { ws_atomic_max_f64(addr, val); }
+__device__ void ws_lto_atomic_min_i64(long long* addr, long long val) { ws_atomic_min_i64(addr, val); }
+__device__ void ws_lto_atomic_max_i64(long long* addr, long long val) { ws_atomic_max_i64(addr, val); }
+__device__ void ws_lto_atomic_add_i128(const WsStageArgs* a, uint32_t off, int64_t v) { ws_atomic_add_i128(a, off, v); }
+__device__ int32_t ws_lto_hash_agg_upsert_n(const WsStageArgs* a, const uint64_t* keys, uint16_t nbits) { return ws_hash_agg_upsert_n(a, keys, nbits); }
+__device__ void ws_lto_smem_init_i64(WsSmemHotCacheI64& sm) { ws_smem_init_i64(sm); }
+__device__ void ws_lto_smem_acc_i64(WsSmemHotCacheI64& sm, const WsStageArgs* a, int32_t gslot, uint32_t agg_idx, long long val, bool do_sum) { ws_smem_acc_i64(sm, a, gslot, agg_idx, val, do_sum); }
+__device__ void ws_lto_smem_flush_i64(WsSmemHotCacheI64& sm, const WsStageArgs* a, uint32_t agg_idx, bool do_sum) { ws_smem_flush_i64(sm, a, agg_idx, do_sum); }
+__device__ void ws_lto_smem_init_f64(WsSmemHotCacheF64& sm) { ws_smem_init_f64(sm); }
+__device__ void ws_lto_smem_acc_f64(WsSmemHotCacheF64& sm, const WsStageArgs* a, int32_t gslot, uint32_t agg_idx, double val) { ws_smem_acc_f64(sm, a, gslot, agg_idx, val); }
+__device__ void ws_lto_smem_flush_f64(WsSmemHotCacheF64& sm, const WsStageArgs* a, uint32_t agg_idx) { ws_smem_flush_f64(sm, a, agg_idx); }
+__device__ uint32_t ws_lto_spark_murmur3_i32(int32_t v, uint32_t seed) { return ws_spark_murmur3_i32(v, seed); }
+__device__ uint32_t ws_lto_spark_murmur3_i64(int64_t v, uint32_t seed) { return ws_spark_murmur3_i64(v, seed); }
+__device__ int32_t ws_lto_spark_part_id(uint32_t hash_val, int32_t num_parts) { return ws_spark_part_id(hash_val, num_parts); }
+__device__ uint32_t ws_lto_warp_alloc_slot(uint32_t* counter) { return ws_warp_alloc_slot(counter); }
+__device__ void ws_lto_warp_add_count(uint32_t* counter, uint32_t val) { ws_warp_add_count(counter, val); }
+}
+)CUDA";
+  return whole_stage_device_preamble() + "\n" + kExports;
+}
+
+static std::string const& whole_stage_lto_query_header()
+{
+  static std::string const kHdr = whole_stage_lto_decls() + R"CUDA(
+#define ws_valid ws_lto_valid
+#define ws_load_i64 ws_lto_load_i64
+#define ws_load_i32 ws_lto_load_i32
+#define ws_load_f64 ws_lto_load_f64
+#define ws_load_f32 ws_lto_load_f32
+#define ws_str_starts_with ws_lto_str_starts_with
+#define ws_str_equals ws_lto_str_equals
+#define ws_str_contains ws_lto_str_contains
+#define ws_probe_first ws_lto_probe_first
+#define ws_probe_next ws_lto_probe_next
+#define ws_atomic_min_f64 ws_lto_atomic_min_f64
+#define ws_atomic_max_f64 ws_lto_atomic_max_f64
+#define ws_atomic_min_i64 ws_lto_atomic_min_i64
+#define ws_atomic_max_i64 ws_lto_atomic_max_i64
+#define ws_atomic_add_i128 ws_lto_atomic_add_i128
+#define ws_hash_agg_upsert_n ws_lto_hash_agg_upsert_n
+#define ws_smem_init_i64 ws_lto_smem_init_i64
+#define ws_smem_acc_i64 ws_lto_smem_acc_i64
+#define ws_smem_flush_i64 ws_lto_smem_flush_i64
+#define ws_smem_init_f64 ws_lto_smem_init_f64
+#define ws_smem_acc_f64 ws_lto_smem_acc_f64
+#define ws_smem_flush_f64 ws_lto_smem_flush_f64
+#define ws_spark_murmur3_i32 ws_lto_spark_murmur3_i32
+#define ws_spark_murmur3_i64 ws_lto_spark_murmur3_i64
+#define ws_spark_part_id ws_lto_spark_part_id
+#define ws_warp_alloc_slot ws_lto_warp_alloc_slot
+#define ws_warp_add_count ws_lto_warp_add_count
+)CUDA";
+  return kHdr;
+}
+
+static std::string const& get_or_build_helpers_ltoir(std::string const& compute_arch)
+{
+  static std::mutex lto_mtx;
+  static std::unordered_map<std::string, std::string> lto_cache;
+  {
+    std::lock_guard<std::mutex> lk(lto_mtx);
+    auto it = lto_cache.find(compute_arch);
+    if (it != lto_cache.end()) { return it->second; }
+  }
+
+  std::string const src      = build_helpers_lto_source();
+  std::string const arch_opt = "--gpu-architecture=" + compute_arch;
+  char const* opts[]         = {arch_opt.c_str(),
+                                "--std=c++17",
+                                "--use_fast_math",
+                                "--device-int128",
+                                "-dlto",
+                                "--relocatable-device-code=true",
+                                "-DWS_ENABLE_FOR256",
+                                "-DWS_ENABLE_VORTEX_BP",
+                                "-DWS_ENABLE_FSST",
+                                "-DWS_ENABLE_SMEM",
+                                "-DWS_ENABLE_MURMUR3"};
+  nvrtcProgram prog{};
+  std::string ir;
+  if (nvrtcCreateProgram(&prog, src.c_str(), "ws_helpers.cu", 0, nullptr, nullptr) == NVRTC_SUCCESS) {
+    if (nvrtcCompileProgram(prog, 11, opts) == NVRTC_SUCCESS) {
+      size_t ir_sz = 0;
+      if (nvrtcGetLTOIRSize(prog, &ir_sz) == NVRTC_SUCCESS && ir_sz > 0) {
+        ir.resize(ir_sz);
+        if (nvrtcGetLTOIR(prog, ir.data()) != NVRTC_SUCCESS) { ir.clear(); }
+      }
+    }
+    nvrtcDestroyProgram(&prog);
+  }
+  std::lock_guard<std::mutex> lk(lto_mtx);
+  auto [it, _] = lto_cache.emplace(compute_arch, std::move(ir));
+  return it->second;
+}
+
+static bool try_compile_via_ltoir_nvjitlink(std::string const& body_cuda_src,
+                                            std::string const& compute_arch,
+                                            std::string& out_ptx)
+{
+  std::string const& helpers_ir = get_or_build_helpers_ltoir(compute_arch);
+  if (helpers_ir.empty()) { return false; }
+
+  // 1. Compile ONLY tiny ~100-line decls + ~25-line query body into LTOIR!
+  std::string const qsrc     = whole_stage_lto_query_header() + "\n" + body_cuda_src;
+  std::string const arch_opt = "--gpu-architecture=" + compute_arch;
+  char const* qopts[]        = {arch_opt.c_str(),
+                                "--std=c++17",
+                                "--use_fast_math",
+                                "--device-int128",
+                                "-dlto",
+                                "--relocatable-device-code=true"};
+  nvrtcProgram qprog{};
+  if (nvrtcCreateProgram(&qprog, qsrc.c_str(), "ws_query.cu", 0, nullptr, nullptr) != NVRTC_SUCCESS) {
+    return false;
+  }
+  if (nvrtcCompileProgram(qprog, 6, qopts) != NVRTC_SUCCESS) {
+    nvrtcDestroyProgram(&qprog);
+    return false;
+  }
+  size_t qir_sz = 0;
+  std::string qir;
+  if (nvrtcGetLTOIRSize(qprog, &qir_sz) != NVRTC_SUCCESS || qir_sz == 0) {
+    nvrtcDestroyProgram(&qprog);
+    return false;
+  }
+  qir.resize(qir_sz);
+  bool got_qir = (nvrtcGetLTOIR(qprog, qir.data()) == NVRTC_SUCCESS);
+  nvrtcDestroyProgram(&qprog);
+  if (!got_qir) { return false; }
+
+  // 2. Link [query_ltoir, helpers_ltoir] with full cross-module LTO inlining -> PTX (100% pure CPU!)
+  std::string sm_arch = compute_arch;
+  if (sm_arch.rfind("compute_", 0) == 0) { sm_arch = "sm_" + sm_arch.substr(8); }
+  std::string const link_arch = "-arch=" + sm_arch;
+  char const* lopts[]         = {"-lto", "-ptx", link_arch.c_str()};
+  nvJitLinkHandle h{};
+  if (nvJitLinkCreate(&h, 3, lopts) != NVJITLINK_SUCCESS) { return false; }
+  bool ok =
+    (nvJitLinkAddData(h, NVJITLINK_INPUT_LTOIR, qir.data(), qir.size(), "ws_query") ==
+     NVJITLINK_SUCCESS) &&
+    (nvJitLinkAddData(h, NVJITLINK_INPUT_LTOIR, helpers_ir.data(), helpers_ir.size(), "ws_helpers") ==
+     NVJITLINK_SUCCESS) &&
+    (nvJitLinkComplete(h) == NVJITLINK_SUCCESS);
+  if (ok) {
+    size_t ptx_sz = 0;
+    if (nvJitLinkGetLinkedPtxSize(h, &ptx_sz) == NVJITLINK_SUCCESS && ptx_sz > 0) {
+      out_ptx.resize(ptx_sz);
+      ok = (nvJitLinkGetLinkedPtx(h, out_ptx.data()) == NVJITLINK_SUCCESS);
+    } else {
+      ok = false;
+    }
+  }
+  nvJitLinkDestroy(&h);
+  return ok;
+}
+
+void warmup_whole_stage_lto_helpers(std::string const& compute_arch)
+{
+  (void)get_or_build_helpers_ltoir(compute_arch);
+}
+
 std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src,
                                                 std::string const& kernel_name,
                                                 uint32_t preamble_flags,
@@ -1518,6 +1789,15 @@ std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src
     if (it != ptx_cache.end()) { return it->second; }
   }
 
+  // P4 Fast Path: Compile tiny query body to LTOIR + link against pre-compiled helpers LTOIR via nvJitLink!
+  std::string ptx;
+  if (try_compile_via_ltoir_nvjitlink(body_cuda_src, compute_arch, ptx)) {
+    std::lock_guard<std::mutex> lk(ptx_mtx);
+    auto [it, _] = ptx_cache.emplace(key, std::move(ptx));
+    return it->second;
+  }
+
+  // Graceful fallback: single-TU NVRTC compile
   std::string const full_src = whole_stage_device_preamble() + "\n" + body_cuda_src;
   std::string const arch_opt = "--gpu-architecture=" + compute_arch;
 
@@ -1548,7 +1828,7 @@ std::string compile_whole_stage_to_ptx_cpu_only(std::string const& body_cuda_src
   }
   size_t ptx_sz = 0;
   nvrtcGetPTXSize(nprog, &ptx_sz);
-  std::string ptx(ptx_sz, '\0');
+  ptx.resize(ptx_sz);
   nvrtcGetPTX(nprog, ptx.data());
   nvrtcDestroyProgram(&nprog);
 
