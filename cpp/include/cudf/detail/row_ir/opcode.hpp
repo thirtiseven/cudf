@@ -131,6 +131,7 @@ enum class [[nodiscard]] opcode : int32_t {
   /// Call of a consumer-supplied device function (`cudf::ast::jit::call`). Its arity and types come
   /// from the call node, not from the operator table.
   UDF_CALL,
+  DIV_CHECK_ZERO,
 };
 
 template <opcode op>
@@ -165,6 +166,7 @@ CUDF_OPCODE_EVALUATOR(ADD_OVERFLOW, add_overflow)
 CUDF_OPCODE_EVALUATOR(SUB_OVERFLOW, sub_overflow)
 CUDF_OPCODE_EVALUATOR(MUL_OVERFLOW, mul_overflow)
 CUDF_OPCODE_EVALUATOR(DIV_OVERFLOW, div_overflow)
+CUDF_OPCODE_EVALUATOR(DIV_CHECK_ZERO, div_check_zero)
 CUDF_OPCODE_EVALUATOR(NEG_OVERFLOW, neg_overflow)
 CUDF_OPCODE_EVALUATOR(ABS_OVERFLOW, abs_overflow)
 CUDF_OPCODE_EVALUATOR(MOD_OVERFLOW, mod_overflow)

@@ -991,6 +991,29 @@ public class CompiledExpressionTest extends CudfTestBase {
   }
 
   @Test
+  void testJitFloatingPointDivisionPolicies() {
+    ColumnReference lhs = new ColumnReference(0);
+    ColumnReference rhs = new ColumnReference(1);
+    JitOperation ieee = new JitOperation(JitOperator.DIV_OVERFLOW, lhs, rhs);
+    JitOperation checked = new JitOperation(JitOperator.DIV_CHECK_ZERO, lhs, rhs)
+        .withExpressionId(42);
+    try (Table t = new Table.TestBuilder()
+             .column(3.0, null, 1.0).column(2.0, 0.0, -0.0).build();
+         CompiledExpression a = ieee.compileJit();
+         CompiledExpression b = checked.compileJit();
+         ColumnVector expected = ColumnVector.fromBoxedDoubles(1.5, null, Double.NEGATIVE_INFINITY);
+         ColumnVector actual = a.computeColumn(t)) {
+      assertColumnsAreEqual(expected, actual);
+      CudfEvaluationException error = Assertions.assertThrows(CudfEvaluationException.class,
+          () -> b.computeColumn(t).close());
+      Assertions.assertEquals(CudfEvaluationException.DIVISION_BY_ZERO, error.getErrorCode());
+      Assertions.assertEquals(2, error.getRowIndex());
+      Assertions.assertEquals("DIV_CHECK_ZERO", error.getOperatorName());
+      Assertions.assertEquals(Integer.valueOf(42), error.getExpressionId());
+    }
+  }
+
+  @Test
   void testJitFusedNullifyingOverflowTransform() {
     try (Table t = new Table.TestBuilder()
         .column(1, 3, 20, 1, 50, 10)

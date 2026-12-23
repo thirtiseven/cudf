@@ -166,6 +166,21 @@ __device__ cuda::std::expected<A, errc> div_overflow(A a, B b)
   return a / b;
 }
 
+/**
+ * @brief Floating-point division with a zero-divisor check, unlike IEEE division.
+ *
+ * @param a Dividend
+ * @param b Divisor
+ * @return `errc::DIVISION_BY_ZERO` for both +0 and -0 divisors, else the quotient
+ */
+template <cuda::std::floating_point A, cuda::std::floating_point B>
+__device__ cuda::std::expected<A, errc> div_check_zero(A a, B b)
+  requires(cuda::std::same_as<A, B>)
+{
+  if (b == 0) { return cuda::std::unexpected{errc::DIVISION_BY_ZERO}; }
+  return div_overflow(a, b);
+}
+
 template <typename A, typename B>
 __device__ cuda::std::expected<numeric::decimal<A>, errc> div_overflow(numeric::decimal<A> a,
                                                                        numeric::decimal<B> b)

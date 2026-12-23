@@ -1350,6 +1350,32 @@ TEST_F(JITLazyEvaluationTest, LogicalOperatorsSkipRightOperand)
   }
 }
 
+TEST_F(JITLazyEvaluationTest, FloatingDivisionChecksSignedZero)
+{
+  using enum cudf::ast::jit::op;
+  auto check = [&]<typename T>() {
+    auto lhs  = column_wrapper<T>{{10, 1, 2, 3}, {1, 0, 1, 1}};
+    auto rhs  = column_wrapper<T>{{T{2}, T{0}, -T{0}, T{0}}};
+    auto tab  = cudf::table_view{{lhs, rhs}};
+    auto& div = cudf::ast::jit::operation(tree, DIV_CHECK_ZERO, {a_ref, b_ref});
+    try {
+      std::ignore = cudf::compute_column_jit(tab, div);
+      FAIL() << "expected division by zero";
+    } catch (cudf::evaluation_error const& e) {
+      EXPECT_EQ(e.error_code(), cudf::errc::DIVISION_BY_ZERO);
+      EXPECT_EQ(e.row_index(), 2);
+      EXPECT_EQ(e.op_name(), "DIV_CHECK_ZERO");
+    }
+    auto& safe = cudf::ast::jit::operation(
+      tree, DIV_CHECK_ZERO, {a_ref, b_ref}, cudf::error_policy::NULLIFY);
+    auto result   = cudf::compute_column_jit(tab, safe);
+    auto expected = column_wrapper<T>{{5, 0, 0, 0}, {1, 0, 0, 0}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view(), VERBOSITY);
+  };
+  check.operator()<float>();
+  check.operator()<double>();
+}
+
 TEST_F(JITLazyEvaluationTest, SharedSubexpressionsAcrossBranches)
 {
   auto table    = cudf::table_view{{a, b, zero, threshold}};

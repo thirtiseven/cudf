@@ -115,6 +115,7 @@ namespace {
     case SUB_OVERFLOW: return opcode::SUB_OVERFLOW;
     case MUL_OVERFLOW: return opcode::MUL_OVERFLOW;
     case DIV_OVERFLOW: return opcode::DIV_OVERFLOW;
+    case DIV_CHECK_ZERO: return opcode::DIV_CHECK_ZERO;
     case NEG_OVERFLOW: return opcode::NEG_OVERFLOW;
     case ABS_OVERFLOW: return opcode::ABS_OVERFLOW;
     case MOD_OVERFLOW: return opcode::MOD_OVERFLOW;

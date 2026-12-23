@@ -11,7 +11,8 @@ import java.nio.ByteBuffer;
  * The subset of libcudf row-IR operators exposed through the Java AST API. Standard comparison,
  * logical, and mathematical operations remain available through {@link BinaryOperation} and
  * {@link UnaryOperation}.
- * Operators ending in {@code _OVERFLOW} and {@link #CHECK_PRECISION} are fallible and support
+ * Operators ending in {@code _OVERFLOW}, {@link #DIV_CHECK_ZERO} and
+ * {@link #CHECK_PRECISION} are fallible and support
  * {@link JitErrorPolicy#NULLIFY}. Other operators require the default
  * {@link JitErrorPolicy#PROPAGATE} policy.
  *
@@ -33,7 +34,7 @@ public enum JitOperator {
   ADD_OVERFLOW(9),
   SUB_OVERFLOW(10),
   MUL_OVERFLOW(11),
-  /** Divide and report division-by-zero and signed-overflow errors. */
+  /** Check integer and decimal division for errors. Floating-point division follows IEEE 754. */
   DIV_OVERFLOW(12),
   NEG_OVERFLOW(13),
   ABS_OVERFLOW(14),
@@ -59,7 +60,9 @@ public enum JitOperator {
   /** Rescale a decimal input to the target scale supplied to {@link JitOperation}. */
   RESCALE(33),
   /** Select input 0 when input 2 is true, otherwise input 1. */
-  IF_ELSE(34);
+  IF_ELSE(34),
+  /** Divide floating-point operands and report a division-by-zero error for either signed zero. */
+  DIV_CHECK_ZERO(35);
 
   private final byte nativeId;
 

@@ -253,6 +253,7 @@ jni_jit_operator_info jni_to_jit_operator(jbyte jni_op_value)
     case 32: return {CAST_TO_DECIMAL128, 1, false, false};
     case 33: return {RESCALE, 1, false, true};
     case 34: return {IF_ELSE, 3, false, false};
+    case 35: return {DIV_CHECK_ZERO, 2, true, false};
     default:
       throw std::invalid_argument(std::format("unexpected JNI AST JIT operator value {}",
                                               static_cast<int32_t>(jni_op_value)));

@@ -232,6 +232,7 @@ struct [[nodiscard]] opcode_info {
       // Placeholder that keeps the table aligned with the opcodes: a UDF_CALL node takes its
       // arity, null behaviour and types from its function declaration, never from this row.
       {"UDF_CALL", PROPAGATE, false, false, {}, NONE},
+      {"DIV_CHECK_ZERO", PROPAGATE, false, true, {FLOATS, ARG0}, ARG0},
     };
 
   auto index = static_cast<size_t>(op);
@@ -273,6 +274,7 @@ std::optional<ast::jit::op> get_ast_operator(opcode op)
     case SUB_OVERFLOW: return ast_op::SUB_OVERFLOW;
     case MUL_OVERFLOW: return ast_op::MUL_OVERFLOW;
     case DIV_OVERFLOW: return ast_op::DIV_OVERFLOW;
+    case DIV_CHECK_ZERO: return ast_op::DIV_CHECK_ZERO;
     case NEG_OVERFLOW: return ast_op::NEG_OVERFLOW;
     case ABS_OVERFLOW: return ast_op::ABS_OVERFLOW;
     case MOD_OVERFLOW: return ast_op::MOD_OVERFLOW;

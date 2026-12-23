@@ -923,6 +923,9 @@ enum class op : uint8_t {
   SINH,
   TAN,
   TANH,
+
+  /// Floating-point division reporting DIVISION_BY_ZERO for either signed zero divisor.
+  DIV_CHECK_ZERO,
 };
 
 /**
