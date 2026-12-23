@@ -528,7 +528,7 @@ struct [[nodiscard]] node {
 
   /**
    * @brief Whether the node only evaluates the arguments that its other arguments make necessary.
-   * @return true for `IF_ELSE` and the logical `AND` and `OR` operators
+   * @return true for `IF_ELSE`, `COALESCE` and the logical `AND` and `OR` operators
    */
   [[nodiscard]] bool is_lazy() const;
 

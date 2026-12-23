@@ -845,8 +845,9 @@ std::string to_cuda_type(cudf::data_type type, bool nullable)
 
 bool node::is_lazy() const
 {
-  return op_ == opcode::IF_ELSE || op_ == opcode::LOGICAL_AND || op_ == opcode::NULL_LOGICAL_AND ||
-         op_ == opcode::LOGICAL_OR || op_ == opcode::NULL_LOGICAL_OR;
+  return op_ == opcode::IF_ELSE || op_ == opcode::COALESCE || op_ == opcode::LOGICAL_AND ||
+         op_ == opcode::NULL_LOGICAL_AND || op_ == opcode::LOGICAL_OR ||
+         op_ == opcode::NULL_LOGICAL_OR;
 }
 
 void node::instantiate(instance_context& ctx)
@@ -863,7 +864,7 @@ void node::instantiate(instance_context& ctx)
   }
 
   if (is_lazy()) {
-    // The condition is the last argument of `IF_ELSE` and the first of the logical operators. All
+    // The condition is the last argument of `IF_ELSE` and the first of the binary operators. All
     // other arguments are conditionally evaluated, so nodes registered while instantiating them
     // must not be reused outside of them.
     auto const condition = op_ == opcode::IF_ELSE ? args_.size() - 1 : 0;
@@ -1047,6 +1048,12 @@ void node::emit_lazy_code(instance_context& instance, target_info const& info, c
     sink.emit(std::format("{} = {};\n}} else {{\n", id_, then_node.id_));
     else_node.emit_code(instance, info, sink);
     sink.emit(std::format("{} = {};\n}}\n", id_, else_node.id_));
+  } else if (op_ == opcode::COALESCE) {
+    args_[0]->emit_code(instance, info, sink);
+    // COALESCE is null-dependent even when the input columns have no null masks.
+    sink.emit(std::format("{0} {1} = {2};\nif (!{1}.has_value()) {{\n", type, id_, args_[0]->id_));
+    args_[1]->emit_code(instance, info, sink);
+    sink.emit(std::format("{} = {};\n}}\n", id_, args_[1]->id_));
   } else {
     auto& lhs                  = *args_[0];
     auto& rhs                  = *args_[1];

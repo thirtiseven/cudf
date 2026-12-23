@@ -1296,6 +1296,23 @@ TEST_F(JITLazyEvaluationTest, IfElseSkipsUnselectedBranch)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result->view(), VERBOSITY);
 }
 
+TEST_F(JITLazyEvaluationTest, CoalesceSkipsUnneededDivision)
+{
+  using enum cudf::ast::jit::op;
+  auto first    = column_wrapper<int32_t>{{0, 20, 0, 40, 0, 60}, {0, 1, 0, 1, 0, 1}};
+  auto table    = cudf::table_view{{a, b, first}};
+  auto ref      = cudf::ast::column_reference{2};
+  auto& div     = cudf::ast::jit::operation(tree, DIV_OVERFLOW, {a_ref, b_ref});
+  auto& expr    = cudf::ast::jit::operation(tree, COALESCE, {ref, div});
+  auto expected = column_wrapper<int32_t>{5, 20, 6, 40, 5, 60};
+  auto result   = cudf::compute_column_jit(table, expr);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result->view(), VERBOSITY);
+
+  // A later output cannot reuse a value declared inside the fallback branch.
+  std::reference_wrapper<cudf::ast::expression const> outputs[]{expr, div};
+  EXPECT_THROW(cudf::compute_table_jit(table, outputs), cudf::evaluation_error);
+}
+
 TEST_F(JITLazyEvaluationTest, IfElseSkipsUnselectedBranchWithNulls)
 {
   auto nullable_a = column_wrapper<int32_t>{{10, 20, 30, 40, 50, 60}, {1, 1, 0, 1, 1, 1}};
